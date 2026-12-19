@@ -111,7 +111,7 @@ assert(api.corridor(cells,route.entry,route.recovery,c2.aircraftRadius)==nil,"Di
 -- and returns control after recovery without surveyed cells or release.
 c2.flatTerrainMode=true; c2.targetY=17; c2.flatMinimumAboveTarget=50
 c2.approachHeading=0; c2.stableTicks=1; c2.diveEntryDistance=160
-c2.waypointRadius=24; c2.approachWidth=20; c2.minDiveSpeed=45; c2.maxDiveSpeed=81
+c2.waypointRadius=24; c2.approachWidth=20
 local frames={{y=157,z=0,vy=0},{y=157,z=1,vy=0},{y=115,z=10,vy=-10},{y=157,z=20,vy=1}}
 local frame=0; tick=0; phaseEvents={}; scanState={stats={}}
 env.ship.getWorldspacePosition=function() local f=frames[math.max(frame,1)]; return {x=4,y=f.y,z=f.z} end
@@ -156,7 +156,7 @@ local directFrames={{z=0,y=157,vy=0},{z=10,y=157,vy=0},{z=20,y=157,vy=0},
     {z=350,y=157,vy=0},{z=355,y=115,vy=-10},{z=360,y=157,vy=1}}
 frame=0; tick=0; phaseEvents={}; scanState={stats={}}
 env.ship.getWorldspacePosition=function() local f=directFrames[math.max(frame,1)]; return {x=0,y=f.y,z=f.z} end
-env.ship.getVelocity=function() local f=directFrames[math.max(frame,1)]; return {x=0,y=f.vy,z=60} end
+env.ship.getVelocity=function() local f=directFrames[math.max(frame,1)]; return {x=0,y=f.vy,z=40} end
 env.os.pullEventRaw=function()
     frame=frame+1; mockClock=mockClock+50
     if frame>#directFrames then return "terminate" end
@@ -164,11 +164,73 @@ env.os.pullEventRaw=function()
 end
 local directRoute={target={x=0,z=500},approach={x=0,z=1},startTrack=0,
     align={x=0,z=0},entry={x=0,z=0},recovery={x=0,z=0}}
-result=api.flight(c2,directRoute,{},nil,157,scanState,false)
+local phaseThrottle={}
+result=api.flight(c2,directRoute,{},nil,157,scanState,false,nil,false,function(_,phase,decision,data)
+    if data and not decision then phaseThrottle[phase]=data.throttle end
+    if data and decision=="pullout clearance limit" then assert(data.throttle==15) end
+end)
 phases=table.concat(phaseEvents,"\n")
 assert(phases:find("TURN") and phases:find("CRUISE") and phases:find("DIVE") and
     phases:find("pullout clearance limit"), phases)
+for _, phase in ipairs({"TURN","CRUISE","DIVE"}) do
+    assert(phaseThrottle[phase]==0, "Expected throttle cutoff at 40 in " .. phase)
+end
 assert(result=="Recovery complete. Manual control.",result)
+-- The moving Small Bomb test should pulse only on a predicted hit during a valid dive.
+local releaseEvents={}
+env.redstone.setOutput=function(side,value)
+    assert(side=="back")
+    releaseEvents[#releaseEvents+1]=value
+end
+local pitch=math.rad(24)
+local levelMatrix=env.ship.getTransformationMatrix
+c2.smallBombLevelDrop=false
+env.ship.getTransformationMatrix=function()
+    if frame~=5 then return levelMatrix() end
+    return {{1,0,0},{0,math.cos(pitch),-math.sin(pitch)},{0,math.sin(pitch),math.cos(pitch)}}
+end
+for _, test in ipairs({{z=424.5,y=136,drop=true},{z=425.5,y=136,drop=false},{z=415,y=115,drop=false}}) do
+    directFrames[5]={z=test.z,y=test.y,vy=-22}
+    directFrames[6]={z=test.z+3,y=157,vy=1}
+    directFrames[7]={z=test.z+6,y=157,vy=1}
+    frame=0; tick=0; phaseEvents={}; releaseEvents={}; scanState={stats={}}
+    local sample
+    api.flight(c2,directRoute,{},nil,157,scanState,false,nil,true,function(tick,phase,decision,data)
+        if tick==5 and data then sample={phase=phase,decision=decision,data=data} end
+    end)
+    assert(sample and sample.phase=="DIVE" and sample.data.floor>117)
+    if test.drop then
+        assert(#releaseEvents==2 and releaseEvents[1] and not releaseEvents[2],"Expected one complete release pulse")
+        assert(sample.decision=="release pulse sent" and sample.data.miss>19 and sample.data.miss<20)
+    else
+        assert(#releaseEvents==0,"Miss or low clearance should not release")
+        assert(sample.decision==(test.y==115 and "pullout clearance limit" or "outside impact tolerance"))
+        if test.y==136 then assert(sample.data.miss>20 and sample.data.miss<21) end
+    end
+end
+env.ship.getTransformationMatrix=levelMatrix
+c2.smallBombLevelDrop=true
+for _, descent in ipairs({0,-8}) do
+    directFrames[5]={z=374,y=157,vy=descent}
+    directFrames[6]={z=376,y=157,vy=0}
+    directFrames[7]={z=378,y=157,vy=0}
+    directFrames[8]={z=380,y=157,vy=0}
+    frame=0; tick=0; phaseEvents={}; releaseEvents={}; scanState={stats={}}
+    local sample
+    local levelResult=api.flight(c2,directRoute,{},nil,157,scanState,false,nil,true,function(tick,phase,decision,data)
+        assert(phase~="DIVE" and phase~="RECOVER")
+        if tick==5 and data then sample={decision=decision,data=data} end
+    end)
+    assert(sample and sample.data.miss<20)
+    if descent==0 then
+        assert(sample.decision=="release pulse sent" and sample.data.pitch==0 and sample.data.throttle==0)
+        assert(levelResult=="Level release complete. Manual control.")
+    else
+        assert(sample.decision=="aircraft not level")
+    end
+    assert(#releaseEvents==2 and releaseEvents[1] and not releaseEvents[2])
+end
+env.redstone.setOutput=function(_,v) assert(not v,"Unexpected release") end
 -- Reaching the entry range while pointing away must abort the pass.
 frame=0; tick=0; phaseEvents={}; scanState={stats={}}
 env.ship.getWorldspacePosition=function() return {x=0,y=157,z=0} end
@@ -188,11 +250,11 @@ missionEnv.fs={combine=function() return "autoPilotF6F.config.lua" end,getDir=fu
 missionEnv.shell={getRunningProgram=function() return "autoPilotF6F.lua" end}
 missionEnv.loadfile=function() return function() return c2 end end
 missionEnv.commands=setmetatable({}, {__index=function() error("Flat mission attempted a terrain command") end})
-local missionTick, modemOpen, packets = 0, false, {}
+local missionTick, modemOpen, packets, abortTick = 0, false, {}, 5
 missionEnv.os={epoch=function() return 1000+missionTick*50 end,startTimer=function() return 1 end,
     pullEventRaw=function()
         missionTick=missionTick+1
-        if missionTick == 5 then return "terminate" end
+        if missionTick == abortTick then return "terminate" end
         return "timer",1
     end}
 missionEnv.rednet={
@@ -208,8 +270,9 @@ missionEnv.rednet={
     end,
 }
 c2.targetX,c2.targetZ=0,500
+local missionSpeed=39
 missionEnv.ship=setmetatable({getWorldspacePosition=function() return {x=4,y=157,z=0} end,
-    getVelocity=function() return {x=-46,y=0,z=0} end},{__index=env.ship})
+    getVelocity=function() return {x=-missionSpeed,y=0,z=0} end},{__index=env.ship})
 setfenv(mission,missionEnv)
 local missionOK,missionErr=pcall(mission,"mission")
 assert(missionOK,tostring(missionErr))
@@ -219,5 +282,42 @@ assert(packets[2].packet.rudder==4 and packets[2].left==15 and packets[2].right=
     "Expected left bank toward waypoint and right rudder toward the westward track")
 assert(packets[3].packet.throttle==0 and packets[3].packet.rudder==0 and not modemOpen,
     "Mission abort did not neutralize the ROM and close the modem")
+local logLines, closed, flushes = {}, false, 0
+missionEnv.fs.open=function(name,mode)
+    assert(name=="f6f_drop_1000.csv" and mode=="w")
+    return {writeLine=function(line) logLines[#logLines+1]=line end,
+        flush=function() flushes=flushes+1 end,close=function() closed=true end}
+end
+missionTick,packets,missionSpeed=0,{},80
+mission("mission","drop")
+assert(closed and flushes>=3 and logLines[1]:find("impact_x,impact_y,impact_z",1,true))
+assert(logLines[#logLines]:find('END,"Manual control requested"',1,true))
+local turnRow=assert(table.concat(logLines,"\n"):match('([^\n]+,TURN,"",[^\n]+)'))
+local columns={}
+for value in (turnRow .. ","):gmatch("([^,]*),") do columns[#columns+1]=value end
+assert(tonumber(columns[27])==-65 and tonumber(columns[30])==15 and tonumber(columns[31])==0,
+    "Log should record commanded left bank and the corresponding redstone levels")
+assert(#packets==3 and packets[1].packet.throttle==0 and packets[2].packet.throttle==0 and packets[2].left==15,
+    "Fast drop turn should cut throttle while keeping bank authority")
+
+missionTick,packets,abortTick=0,{},100
+logLines,closed={},false
+local steep=math.rad(32)
+missionEnv.ship.getWorldspacePosition=function() return {x=0,y=missionTick<3 and 130 or 157,z=0} end
+missionEnv.ship.getVelocity=function() return {x=0,y=missionTick<3 and 0 or 20,z=46} end
+missionEnv.ship.getTransformationMatrix=function()
+    if missionTick<3 then return levelMatrix() end
+    return {{1,0,0},{0,math.cos(steep),math.sin(steep)},{0,-math.sin(steep),math.cos(steep)}}
+end
+mission("mission","drop")
+local climbRow=assert(table.concat(logLines,"\n"):match('([^\n]+,CLIMB,"",[^\n]+)'))
+columns={}
+for value in (climbRow .. ","):gmatch("([^,]*),") do columns[#columns+1]=value end
+assert(tonumber(columns[28])==8,"Drop-mode climb should ease into altitude with an 8 degree cap")
+assert(tonumber(columns[35])==0,"Overspeed climb should cut throttle")
+assert(missionTick==18 and closed and not modemOpen)
+assert(logLines[#logLines]:find("Full down elevator did not lower the nose",1,true))
+assert(packets[#packets].packet.throttle==0 and packets[#packets].packet.rudder==0)
+assert(outputs.top==0 and outputs.bottom==0 and outputs.back==0)
 print("F6F terrain cache, flat mission, dive, and recovery tests passed")
 

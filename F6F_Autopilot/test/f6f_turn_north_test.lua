@@ -17,6 +17,7 @@ local function replay(mode, argument, sample, stopEvent, delayTimer, omegaAt, re
         getOmega=function() return omegaAt and omegaAt(samples) or {x=0,y=0,z=0} end,
     }
     local packets, modemOpen = {}, false
+    local logLines, logClosed = {}, false
     if remote then
         env.ship.getVelocity = function() return remote.velocity(samples) end
         env.rednet = {
@@ -34,6 +35,16 @@ local function replay(mode, argument, sample, stopEvent, delayTimer, omegaAt, re
                 return true
             end,
         }
+        if mode == "waypoint" then
+            env.ship.getWorldspacePosition = function() return {x=100, z=100} end
+            env.fs = {open=function(path, flags)
+                assert(path == "f6f_cruise_0.csv" and flags == "w")
+                return {
+                    writeLine=function(line) logLines[#logLines+1] = line end,
+                    close=function() logClosed = true end,
+                }
+            end}
+        end
     end
     env.redstone = {
         setAnalogOutput=function(side, value)
@@ -68,15 +79,17 @@ local function replay(mode, argument, sample, stopEvent, delayTimer, omegaAt, re
         end,
     }
     local program = setfenv(assert(loadfile("f6fTurnNorth.lua")), env)
-    local ok, err = pcall(program, mode, argument, remote and remote.option)
-    if mode == "run" or mode == "remote" then
+    local ok, err = pcall(program, mode, argument, remote and remote.option, remote and remote.z,
+        remote and remote.variant)
+    if mode == "run" or mode == "remote" or mode == "waypoint" then
         for _, side in ipairs({"front", "right", "left", "top", "bottom"}) do
             assert(outputs[side] == 0, side .. " was not cleared")
         end
         assert(next(timers) == nil, "Timer was left active")
     end
     assert(not modemOpen, "Modem was left open")
-    return ok, err, frames, table.concat(messages, "\n"), writes, now, packets
+    if mode == "waypoint" then assert(logClosed, "Cruise log was left open") end
+    return ok, err, frames, table.concat(messages, "\n"), writes, now, packets, logLines
 end
 
 local function constant(quaternion)
@@ -216,4 +229,70 @@ for index, packet in ipairs(packets) do
     assert(packet.rudder == 0 and packet.throttle == (index == #packets and 0 or 8))
 end
 
-print("F6F north-turn calibration, heading, remote rudder and shutdown tests passed")
+local function waypointReplay(tracks, variant, speeds)
+    local ok, err, _, _, _, _, packets, lines = replay("waypoint", "27", constant(orientation(180)), nil, nil, nil, {
+        option="1000", z="100", variant=variant,
+        velocity=function(index)
+            -- End this replay on sensor failure and check the same shutdown path as a real failure.
+            return tracks[index] and velocity(90+tracks[index], speeds and speeds[index] or 50) or {x=0/0, z=0}
+        end,
+    })
+    assert(not ok and err:find("Invalid ship velocity", 1, true))
+    local neutral = packets[#packets]
+    assert(neutral.throttle == 0 and neutral.rudder == 0 and #lines == #tracks+1)
+    local rows = {}
+    for i = 2, #lines do
+        local bearing, track, error, bank, rate, state, event =
+            lines[i]:match("^[^,]*,([^,]*),([^,]*),([^,]*),[^,]*,([^,]*),[^,]*,([^,]*),([^,]*),(.*)$")
+        assert(tonumber(bearing) == 90)
+        if track ~= "" then
+            assert(math.abs(tonumber(track)-90-tracks[i-1]) < 0.001)
+            assert(math.abs(tonumber(error)+tracks[i-1]) < 0.001)
+        end
+        rows[i-1] = {track=tonumber(track), bank=tonumber(bank), rate=tonumber(rate), state=state, event=event}
+    end
+    return rows
+end
+
+for _, side in ipairs({-1, 1}) do
+    local tracks = {0, 3*side, -3*side, 3*side, 3*side, 3*side, 3*side, 0, 0, 0}
+    local rows = waypointReplay(tracks)
+    for i = 1, 5 do assert(rows[i].bank == 0, "Transient drift commanded bank") end
+    assert(rows[6].event == "hold_to_correct/three_same_side_updates" and rows[6].bank*side == -1.5)
+    assert(rows[7].bank*side < -1.5 and math.abs(rows[7].bank) < 3)
+    assert(rows[8].event == "correct_to_settle/within_tolerance" and rows[8].bank*side < 0)
+    assert(rows[9].event == "settle_to_hold" and rows[9].bank == 0)
+end
+
+local acquisition = waypointReplay({60})
+assert(acquisition[1].bank == -65 and acquisition[1].state == "acquire")
+local approachTracks = {3, 3, 3, 0.5, 0}
+local baseline = waypointReplay(approachTracks, "baseline")
+local approach = waypointReplay(approachTracks)
+assert(approach[1].bank == -16, "The original fine correction should finish acquisition")
+for i, row in ipairs(approach) do
+    assert(row.bank == baseline[i].bank, "The first turn and rollout should match baseline")
+end
+assert(approach[4].event == "correct_to_hold/cruise_ready")
+
+-- Replay the speed dip and near-reversal logged at 33 s, with the bearing rotated to east.
+-- Track was absent in the log below 20 blocks/s, so use arbitrary directions for those samples.
+local recovery = waypointReplay(
+    {0, 0, 0, 0, 168.550, 173.007, 175.124, 177.339, 0, 0, 0, 0, 0}, nil,
+    {50, 8.26, 11.31, 19.09, 22.70, 26.48, 26.24, 22.83, 18.49, 13.01, 25, 25, 25})
+assert(recovery[2].event == "hold_to_track_wait/track_lost")
+for i = 2, 12 do
+    assert(recovery[i].state == "track_wait" and recovery[i].bank == 0 and not recovery[i].track,
+        "The speed dip and track jump must leave the wings level")
+end
+assert(recovery[13].event == "track_wait_to_hold/track_recovered" and recovery[13].rate == 0)
+
+local largeDrift = waypointReplay({0, 80, -70, 80, 80, 80})
+for i = 1, 5 do
+    assert(largeDrift[i].bank == 0, "A large transient track error must not trigger acquisition")
+end
+assert(largeDrift[6].bank == -65 and largeDrift[6].event == "hold_to_acquire/three_same_side_updates")
+local suddenJump = waypointReplay({0, 3, 3, 80, 3, 0})
+assert(suddenJump[4].bank == 0, "Two small errors must not qualify a single large error for acquisition")
+
+print("F6F north-turn, cruise correction, remote rudder and shutdown tests passed")

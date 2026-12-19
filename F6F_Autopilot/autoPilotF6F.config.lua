@@ -14,8 +14,8 @@ return {
     turnRadius = 80,                  -- Approximate radius from the manual turn
 
     -- Measure these in manual flight. Speeds are in blocks/second.
-    rotationSpeed = 25, cruiseSpeed = 58,
-    minTurnSpeed = 45, minDiveSpeed = 45, maxDiveSpeed = 81,
+    rotationSpeed = 25, cruiseSpeed = 40,
+    minTurnSpeed = 35, minDiveSpeed = 35, maxDiveSpeed = 81,
     recoveryLoss = 45, recoveryDistance = 100,
     aircraftRadius = 16, aircraftDepth = 5, -- Provisional bounds, check on the F6F
     clearanceMargin = 12,
@@ -44,7 +44,8 @@ return {
     flightOnly = true,
     flatTerrainMode = true,           -- Temporary flight test: no obstacle detection
     flatMinimumAboveTarget = 50,      -- Minimum aircraft underside Y above target Y
-    releaseTolerance = 6, fineRadius = 20,
+    releaseTolerance = 20, fineRadius = 21,
+    smallBombLevelDrop = true,        -- Hold approach altitude during the Small Bomb pass
     pulseTicks = 2,
 
     -- Overworld inclusive build range. The survey reads only the planned corridors.
