@@ -1,0 +1,911 @@
+-- JPCreate2.5 F6F single-pass autopilot. See autoPilotF6F.config.lua.
+local CELL = 8
+local TICK = 0.05
+local AIR = { ["minecraft:air"] = true, ["minecraft:cave_air"] = true, ["minecraft:void_air"] = true }
+local AXES = { ["+x"] = {x=1,y=0,z=0}, ["-x"] = {x=-1,y=0,z=0},
+    ["+z"] = {x=0,y=0,z=1}, ["-z"] = {x=0,y=0,z=-1} }
+local FACING = {east=AXES["+x"], west=AXES["-x"], south=AXES["+z"], north=AXES["-z"],
+    up={x=0,y=1,z=0}, down={x=0,y=-1,z=0}}
+local POSITIVE_FACING = {x="east",y="up",z="south"}
+
+local function clamp(n, low, high) return math.max(low, math.min(high, n)) end
+local function signedAngle(n) return (n + 180) % 360 - 180 end
+local function heading(x, z) return math.deg(math.atan2(-x, z)) end
+local function length(x, z) return math.sqrt(x*x + z*z) end
+local function direction(yaw) return {x=-math.sin(math.rad(yaw)), z=math.cos(math.rad(yaw))} end
+local function advance(pos, dir, distance) return {x=pos.x+dir.x*distance, z=pos.z+dir.z*distance} end
+local function key(x, z) return x .. ":" .. z end
+local function finite(n) return type(n) == "number" and n > -math.huge and n < math.huge end
+
+local function validate(c, surveying)
+    local function number(name, minimum, maximum, integer)
+        local n = c[name]
+        assert(finite(n) and n >= minimum and n <= maximum and (not integer or n % 1 == 0),
+            "Set " .. name .. " in autoPilotF6F.config.lua (" .. minimum .. " to " .. maximum .. ")")
+    end
+    for _, name in ipairs({"targetX", "targetZ"}) do number(name, -29999000, 29999000, true) end
+    for _, name in ipairs({"runwayHeading", "approachHeading"}) do number(name, -360, 360) end
+    for _, name in ipairs({"climbDistance", "diveEntryDistance", "alignmentDistance", "turnRadius",
+        "recoveryDistance", "approachWidth", "waypointRadius"}) do number(name, 1, 2000) end
+    for _, name in ipairs({"rotationSpeed", "cruiseSpeed", "minTurnSpeed", "minDiveSpeed", "maxDiveSpeed"}) do
+        number(name, 1, 250)
+    end
+    for _, name in ipairs({"approachHeight", "recoveryLoss", "aircraftRadius", "aircraftDepth",
+        "clearanceMargin", "turnFloorMargin", "altitudeTolerance"}) do number(name, 1, 384) end
+    number("maxBank", 11, 85)
+    for _, name in ipairs({"rotationPitch", "climbPitch", "divePitch", "recoveryPitch",
+        "turnPull", "trackTolerance", "bankTolerance"}) do number(name, 1, 60) end
+    for _, name in ipairs({"rollGain", "rollDamping", "pitchGain", "pitchDamping", "throttleGain"}) do
+        number(name, 0, 20)
+    end
+    for _, name in ipairs({"takeoffTimeout", "flightTimeout", "recoveryTimeout"}) do number(name, 1, 600) end
+    for _, name in ipairs({"cruiseThrottle", "diveThrottle"}) do number(name, 0, 15, true) end
+    number("controlDelay", TICK, 5)
+    number("stableTicks", 1, 100, true)
+    number("releaseTolerance", 1, 64)
+    number("fineRadius", 1, 64, true)
+    number("pulseTicks", 1, 20, true)
+    number("maxSurveyCells", 1, 8000, true)
+    number("surveySampleSpacing", 32, 2000)
+    number("surveyEstimateMargin", 1, 384)
+    number("surveyLookaheadSeconds", 1, 20)
+    number("minY", -2048, 2046, true)
+    number("maxY", c.minY + 1, 2047, true)
+    assert(c.fineRadius >= math.ceil(c.releaseTolerance) + 1, "Fine survey must cover the release tolerance")
+    assert(c.minDiveSpeed < c.maxDiveSpeed and c.cruiseSpeed >= c.minTurnSpeed,
+        "Check the calibrated speed limits")
+    assert(c.approachHeight > c.recoveryLoss + c.aircraftDepth + c.clearanceMargin,
+        "Approach height must exceed the pullout allowance")
+    assert(type(c.dimension) == "string" and c.dimension:match("^[%w_.-]+:[%w_./-]+$"), "Invalid dimension")
+    assert(AXES[c.forward], "Invalid aircraft forward axis")
+    if surveying then return end
+    assert(type(c.releaseEnabled) == "boolean", "Set releaseEnabled to true or false")
+    if c.flatTerrainMode then
+        assert(c.flightOnly and not c.releaseEnabled, "Flat terrain mode requires flightOnly and release disabled")
+        assert(finite(c.targetY), "Flat terrain mode requires targetY")
+        number("flatMinimumAboveTarget", 1, 384)
+    end
+    assert(not c.flightOnly or not c.releaseEnabled, "Flight-only mode requires releaseEnabled = false")
+    assert(type(c.rack) == "table" and FACING[c.rack.facing], "Invalid Warium rack facing")
+    for _, axis in ipairs({"x", "y", "z"}) do
+        local n = c.rack[axis]
+        assert(c.flightOnly or (finite(n) and n % 1 == 0 and math.abs(n) <= 128), "Set rack." .. axis .. " to a block offset")
+    end
+    local seen = {}
+    for _, name in ipairs({"rollLeft", "rollRight", "pitchUp", "pitchDown", "throttle", "release"}) do
+        local side = c.outputs[name]
+        assert(({left=true,right=true,top=true,bottom=true,front=true,back=true})[side] and not seen[side],
+            "Assign a different redstone side to " .. name)
+        seen[side] = true
+    end
+end
+
+local function telemetry(c)
+    local pos = ship.getWorldspacePosition()
+    local vel = ship.getVelocity()
+    local omega = ship.getOmega()
+    local m = ship.getTransformationMatrix()
+    local axis = AXES[c.forward]
+    local fx = m[1][1]*axis.x + m[1][3]*axis.z
+    local fy = m[2][1]*axis.x + m[2][3]*axis.z
+    local fz = m[3][1]*axis.x + m[3][3]*axis.z
+    local yaw, speed = heading(fx, fz), length(vel.x, vel.z)
+    local right = direction(yaw + 90)
+    local roll = math.deg(math.atan2(m[1][2]*right.x + m[3][2]*right.z, m[2][2]))
+    local forwardLength = math.sqrt(fx*fx + fy*fy + fz*fz)
+    assert(finite(pos.x) and finite(pos.y) and finite(pos.z) and finite(speed) and finite(vel.y)
+        and finite(roll) and finite(forwardLength) and forwardLength > 0
+        and finite(omega.x) and finite(omega.y) and finite(omega.z), "Invalid ship telemetry")
+    return {pos=pos, vel=vel, omega=omega, yaw=yaw, speed=speed, roll=roll,
+        track=speed >= 3 and heading(vel.x, vel.z) or yaw, pitch=math.deg(math.atan2(fy, length(fx, fz))),
+        pitchRate=math.deg(omega.x*right.x + omega.z*right.z),
+        rollRate=math.deg(omega.x*fx + omega.y*fy + omega.z*fz) / forwardLength}
+end
+
+local function routeFor(c, start, initialTrack)
+    local target = {x=c.targetX + 0.5, z=c.targetZ + 0.5}
+    local approach = direction(c.approachHeading)
+    local takeoff = direction(initialTrack or c.runwayHeading)
+    local entry = advance(target, approach, -c.diveEntryDistance)
+    local align = advance(entry, approach, -c.alignmentDistance)
+    local gate = advance(start, takeoff, c.climbDistance)
+    local recovery = advance(target, approach, c.recoveryDistance + c.maxDiveSpeed*c.controlDelay)
+    if not c.flightOnly then
+        assert(length(gate.x-align.x, gate.z-align.z) > c.waypointRadius, "Climb gate and alignment waypoint overlap")
+    end
+    return {target=target, entry=entry, align=align, gate=gate, recovery=recovery, approach=approach,
+        startTrack=initialTrack or c.runwayHeading,
+        segments={{start,gate,c.approachWidth},{gate,align,c.turnRadius*2},{align,entry,c.turnRadius},
+            {entry,recovery,c.approachWidth}}}
+end
+
+local function distanceToSegment(x, z, a, b)
+    local dx, dz = b.x-a.x, b.z-a.z
+    local t = clamp(((x-a.x)*dx + (z-a.z)*dz) / math.max(dx*dx + dz*dz, 1), 0, 1)
+    return length(x-a.x-t*dx, z-a.z-t*dz)
+end
+
+-- Only completed 8x8 scans are inserted in map. Sparse samples never imply coverage.
+local CACHE_ROOT = "f6f_terrain_cache"
+local function surveyCache(c)
+    local signature = ("v2_%s_%d_%d_%d_%d_%d"):format(
+        c.dimension:gsub("[^%w]", "_"),c.minY,c.maxY,c.targetX,c.targetZ,c.fineRadius)
+    local folder = fs.combine(CACHE_ROOT, signature)
+    fs.makeDir(folder)
+    local map, activeChunk = {}, nil
+    local stats = {scanned=0,cached=0,started=os.epoch("utc"),error=nil}
+    local function filename(x,z) return fs.combine(folder, ("%d_%d.dat"):format(x,z)) end
+    local function fineCell(x,z)
+        local x0,z0=x*CELL,z*CELL
+        return x0 <= c.targetX+c.fineRadius and x0+CELL-1 >= c.targetX-c.fineRadius
+            and z0 <= c.targetZ+c.fineRadius and z0+CELL-1 >= c.targetZ-c.fineRadius
+    end
+    local function get(x,z)
+        local id = key(x,z)
+        if map[id] then return map[id] end
+        local path = filename(x,z)
+        if not fs.exists(path) then return nil end
+        local f = fs.open(path,"r")
+        if not f then return nil end
+        local data = f.readAll(); f.close()
+        local ok, cell = pcall(textutils.unserialize,data)
+        if not ok or type(cell) ~= "table" or cell.x ~= x or cell.z ~= z or
+            not finite(cell.top) or cell.top < c.minY or cell.top > c.maxY+1 or
+            (fineCell(x,z) and type(cell.columns) ~= "table") then return nil end
+        if cell.columns then
+            for i=1,CELL*CELL do
+                local y=cell.columns[i]
+                if y ~= nil and (not finite(y) or y < c.minY or y > c.maxY+1) then return nil end
+            end
+        end
+        map[id]=cell; stats.cached=stats.cached+1
+        return cell
+    end
+    local function cleanup()
+        if activeChunk then
+            local chunk = activeChunk
+            assert(commands.exec(("execute in %s run forceload remove %d %d"):format(c.dimension,chunk.x,chunk.z)),
+                ("Could not release survey chunk X %d Z %d"):format(chunk.x,chunk.z))
+            activeChunk=nil
+        end
+    end
+    local function scan(x,z)
+        local cached=get(x,z)
+        if cached then return cached end
+        local x0,z0=x*CELL,z*CELL
+        local chunkX,chunkZ=math.floor(x0/16)*16,math.floor(z0/16)*16
+        local prefix="execute in " .. c.dimension
+        local check=("%s if loaded %d %d %d"):format(prefix,chunkX,c.minY,chunkZ)
+        local ok, result=pcall(function()
+            if not commands.exec(check) then
+                assert(c.loadSurveyChunks,("Survey chunk unloaded at X %d Z %d"):format(chunkX,chunkZ))
+                if commands.exec(("%s run forceload add %d %d"):format(prefix,chunkX,chunkZ)) then
+                    activeChunk={x=chunkX,z=chunkZ}
+                end
+                local loaded=false
+                for attempt=1,40 do
+                    if commands.exec(check) then loaded=true; break end
+                    sleep(0.25)
+                end
+                assert(loaded,("Could not load survey chunk X %d Z %d"):format(chunkX,chunkZ))
+            end
+            local cell={x=x,z=z}
+            local fine=fineCell(x,z)
+            if fine then cell.columns={} end
+            local remaining=CELL*CELL
+            for top=c.maxY,c.minY,-64 do
+                local bottom=math.max(c.minY,top-63)
+                local readOk,blocks=pcall(commands.getBlockInfos,x0,bottom,z0,x0+CELL-1,top,z0+CELL-1,c.dimension)
+                assert(readOk and type(blocks)=="table" and #blocks==CELL*CELL*(top-bottom+1),
+                    ("Unreadable survey cell X %d Z %d"):format(x0,z0))
+                for n=#blocks,1,-1 do
+                    local block=blocks[n]
+                    assert(type(block)=="table" and type(block.name)=="string","Invalid terrain block result")
+                    if not AIR[block.name] then
+                        local y=bottom+math.floor((n-1)/(CELL*CELL))+1
+                        cell.top=cell.top or y
+                        if not fine then break end
+                        local column=(n-1)%(CELL*CELL)+1
+                        if not cell.columns[column] then cell.columns[column]=y; remaining=remaining-1 end
+                    end
+                end
+                if (not fine and cell.top) or remaining==0 then break end
+            end
+            cell.top=cell.top or c.minY
+            local path=filename(x,z)
+            local tmp=path .. ".tmp"
+            local f=assert(fs.open(tmp,"w"),"Cannot write terrain cache")
+            f.write(textutils.serialize(cell)); f.close()
+            if fs.exists(path) then fs.delete(path) end
+            fs.move(tmp,path)
+            map[key(x,z)]=cell
+            stats.scanned=stats.scanned+1
+            return cell
+        end)
+        cleanup()
+        if not ok then error(result,0) end
+        return result
+    end
+    local function needed(a,b,radius)
+        local list={}
+        local buffer=radius+CELL*math.sqrt(2)/2
+        for x=math.floor((math.min(a.x,b.x)-buffer)/CELL),math.floor((math.max(a.x,b.x)+buffer)/CELL) do
+            for z=math.floor((math.min(a.z,b.z)-buffer)/CELL),math.floor((math.max(a.z,b.z)+buffer)/CELL) do
+                if distanceToSegment((x+0.5)*CELL,(z+0.5)*CELL,a,b)<=buffer and not get(x,z) then
+                    list[#list+1]={x=x,z=z}
+                end
+            end
+        end
+        table.sort(list,function(u,v)
+            return length((u.x+0.5)*CELL-a.x,(u.z+0.5)*CELL-a.z) <
+                length((v.x+0.5)*CELL-a.x,(v.z+0.5)*CELL-a.z)
+        end)
+        return list
+    end
+    return {map=map,get=get,scan=scan,needed=needed,cleanup=cleanup,stats=stats}
+end
+
+local function initialSurvey(c,route,survey)
+    local highest=-math.huge
+    local function sample(x,z)
+        local cell=survey.scan(math.floor(x/CELL),math.floor(z/CELL))
+        highest=math.max(highest,cell.top)
+    end
+    sample(c.targetX,c.targetZ)
+    for _,segment in ipairs(route.segments) do
+        local a,b=segment[1],segment[2]
+        local count=math.max(1,math.ceil(length(b.x-a.x,b.z-a.z)/c.surveySampleSpacing))
+        for i=0,count do
+            local t=i/count
+            sample(a.x+(b.x-a.x)*t,a.z+(b.z-a.z)*t)
+        end
+    end
+    local start=route.segments[1][1]
+    local runwayEnd=advance(start,direction(route.startTrack),32)
+    local required=survey.needed(start,runwayEnd,c.aircraftRadius)
+    for _,cell in ipairs(required) do survey.scan(cell.x,cell.z) end
+    return highest,runwayEnd
+end
+
+local function columnTop(cells, x, z)
+    local cell = cells[key(math.floor(x/CELL), math.floor(z/CELL))]
+    if not cell then return nil end
+    if not cell.columns then return cell.top, false end
+    return cell.columns[z % CELL*CELL + x % CELL + 1] or -math.huge, true
+end
+
+local function corridorTop(cells, a, b, radius)
+    local highest = -math.huge
+    local buffer = radius + CELL*math.sqrt(2)/2
+    for x = math.floor((math.min(a.x,b.x)-buffer)/CELL), math.floor((math.max(a.x,b.x)+buffer)/CELL) do
+        for z = math.floor((math.min(a.z,b.z)-buffer)/CELL), math.floor((math.max(a.z,b.z)+buffer)/CELL) do
+            if distanceToSegment((x+0.5)*CELL, (z+0.5)*CELL, a, b) <= buffer then
+                local cell = cells[key(x,z)]
+                if not cell then return nil end
+                highest = math.max(highest, cell.top)
+            end
+        end
+    end
+    return highest
+end
+
+-- Test every crossed X/Z column along a projectile tick, including fast horizontal motion.
+local function impactSegment(cells, x, y, z, dx, dy, dz)
+    local t, ix, iz = 0, math.floor(x), math.floor(z)
+    local sx, sz = dx < 0 and -1 or 1, dz < 0 and -1 or 1
+    local tx = dx == 0 and math.huge or (ix + (sx == 1 and 1 or 0) - x)/dx
+    local tz = dz == 0 and math.huge or (iz + (sz == 1 and 1 or 0) - z)/dz
+    local dtx = dx == 0 and math.huge or 1/math.abs(dx)
+    local dtz = dz == 0 and math.huge or 1/math.abs(dz)
+    while t <= 1 do
+        local stop = math.min(tx,tz,1)
+        local top, exact = columnTop(cells,ix,iz)
+        if not top then return nil, true end
+        if math.min(y+dy*t,y+dy*stop) <= top then
+            if not exact then return nil, true end
+            local hit = dy < 0 and clamp((top-y)/dy,t,stop) or t
+            return {x=x+dx*hit, y=y+dy*hit, z=z+dz*hit}
+        end
+        if stop == 1 then break end
+        if tx <= stop then ix, tx = ix+sx, tx+dtx end
+        if tz <= stop then iz, tz = iz+sz, tz+dtz end
+        t = stop
+    end
+end
+
+local function predict(cells, s, rack, facing)
+    local p = ship.transformPositionToWorld(rack.x+0.5,rack.y-0.9,rack.z+0.5)
+    local q = ship.getQuaternion()
+    -- Quaternion rotation for the Warium impulse. VS scales the position but only rotates velocity.
+    local tx = 2*(q.y*facing.z-q.z*facing.y)
+    local ty = 2*(q.z*facing.x-q.x*facing.z)
+    local tz = 2*(q.x*facing.y-q.y*facing.x)
+    local rx, ry, rz = p.x-s.pos.x, p.y-s.pos.y, p.z-s.pos.z
+    local w = s.omega
+    local dx = 0.2*(facing.x+q.w*tx+q.y*tz-q.z*ty) + (s.vel.x+w.y*rz-w.z*ry)*TICK
+    local dy = 0.2*(facing.y+q.w*ty+q.z*tx-q.x*tz) + (s.vel.y+w.z*rx-w.x*rz)*TICK
+    local dz = 0.2*(facing.z+q.w*tz+q.x*ty-q.y*tx) + (s.vel.z+w.x*ry-w.y*rx)*TICK
+    local x, y, z = p.x, p.y, p.z
+    for tick = 1, 240 do
+        local hit, unknown = impactSegment(cells,x,y,z,dx,dy,dz)
+        if hit then return hit, tick end
+        if unknown then return nil end
+        x, y, z = x+dx, y+dy, z+dz
+        dx, dy, dz = dx*0.99, dy*0.99-0.05, dz*0.99
+    end
+end
+
+local function rackBlock(c, rack, offset)
+    return commands.getBlockInfo(rack.x,rack.y+offset,rack.z,c.dimension)
+end
+
+local function verifyRack(c, rack)
+    local block = rackBlock(c,rack,0)
+    local state = block.state or {}
+    assert(rackBlock(c,rack,-1).name == "minecraft:air", "Warium requires ordinary air one block below the rack")
+    -- Read the real rack even in dry runs where a dummy replaces the bomb.
+    if c.releaseEnabled then
+        assert(block.name == c.rack.block, "Configured bomb is absent from the rack")
+        local facing = state.facing or POSITIVE_FACING[state.axis] or "north"
+        assert(facing == c.rack.facing, "Configured rack facing differs from block state")
+    end
+end
+
+local function setControls(c, s, bank, pitch, throttle, pull, quietRoll)
+    local rollOut = c.rollGain*(bank-s.roll) - c.rollDamping*s.rollRate
+    if quietRoll then rollOut = 0 end
+    local pitchOut = c.pitchGain*(pitch-s.pitch) - c.pitchDamping*s.pitchRate + (pull or 0)
+    local out = c.outputs
+    local function split(n, positive, negative)
+        redstone.setAnalogOutput(positive, math.floor(clamp(n,0,15)+0.5))
+        redstone.setAnalogOutput(negative, math.floor(clamp(-n,0,15)+0.5))
+    end
+    split(rollOut,out.rollRight,out.rollLeft)
+    split(pitchOut,out.pitchUp,out.pitchDown)
+    if throttle ~= nil then redstone.setAnalogOutput(out.throttle,math.floor(clamp(throttle,0,15)+0.5)) end
+end
+
+local function clearOutputs(c)
+    for _, side in pairs(c.outputs) do redstone.setAnalogOutput(side,0) end
+end
+
+local function remoteLink(id)
+    assert(finite(id) and id >= 0 and id < 65533 and id % 1 == 0, "Invalid remoteComputer ID")
+    local opened = not rednet.isOpen("right")
+    if opened then rednet.open("right") end
+    local sequence, lastSend, rudder = 0, nil, 0
+    local function send(throttle, angle)
+        sequence = sequence+1
+        assert(rednet.isOpen("right") and rednet.send(id, {
+            throttle=throttle, rudder=angle, sentAt=os.epoch("utc"), sequence=sequence,
+        }, "f6f-remote-v1"), "Right modem could not send to ROM " .. id)
+    end
+    return {
+        update=function(now, throttle, slip)
+            if not lastSend or now-lastSend >= 100 then
+                if slip then
+                    local target = clamp((math.abs(slip)-2)*0.5,0,5)*(slip < 0 and -1 or 1)
+                    rudder = rudder+clamp(target-rudder,-2,2) -- 20 degrees/s at 10 updates/s
+                else
+                    rudder = 0
+                end
+                send(math.floor(clamp(throttle,0,15)+0.5),rudder)
+                lastSend = now
+            end
+            return rudder
+        end,
+        close=function()
+            if not pcall(send,0,0) then print("ROM neutral send failed. Receiver watchdog will cut throttle.") end
+            if opened and rednet.isOpen("right") then rednet.close("right") end
+        end,
+    }
+end
+
+-- The north test uses a fixed bearing. For a live waypoint, measure how fast the error closes.
+local function coordinatedBank(state, error, usingTrack, gap, s, maxBank)
+    local distance = math.abs(error)
+    if state.usingTrack ~= usingTrack then
+        state.previousError, state.errorRate, state.opposite = nil, 0, nil
+        state.driftDirection, state.driftTicks = nil, 0
+    end
+    if state.previousError and gap > 0 then
+        local rate = signedAngle(error-state.previousError)/gap
+        state.errorRate = state.errorRate + gap/(0.2+gap)*(rate-state.errorRate)
+    end
+    state.previousError, state.usingTrack = error, usingTrack
+    if distance < 170 then state.opposite = nil end
+    if distance >= 175 and not state.opposite then
+        state.opposite = (error == -180 or error > 0) and 1 or -1
+    end
+    local direction = error > 0 and 1 or -1
+    -- A brief drop in waypoint error can otherwise level the wings with 10 degrees still to go.
+    local rollOut = distance <= 4 and state.errorRate*error < 0 and math.abs(state.errorRate)*0.35 >= distance
+    if state.holding then
+        if distance >= 2 and not rollOut and math.abs(s.roll) <= 3 and math.abs(s.rollRate) < 10 then
+            state.driftTicks = state.driftDirection == direction and state.driftTicks+1 or 1
+            state.driftDirection = direction
+            if state.driftTicks >= 3 then state.holding = false end
+        else
+            state.driftDirection, state.driftTicks = nil, 0
+        end
+    elseif distance <= 1 or rollOut then
+        state.holding = true
+        state.driftDirection, state.driftTicks = nil, 0
+    end
+    if state.holding then return 0, math.abs(s.roll) <= 1.5 and math.abs(s.rollRate) <= 5 end
+    -- Start at 16 degrees for fine corrections and build to 32 by 10 degrees off course.
+    local minimumBank = 16 + 16*clamp((distance-2)/8,0,1)
+    return (state.opposite or direction)*clamp(math.max(distance*1.15,minimumBank),0,maxBank), false
+end
+
+local function runFlight(c, route, map, rack, altitude, survey, groundStart, link)
+    local phase, phaseTicks, totalTicks, stable = groundStart and "TAKEOFF" or "CLIMB", 0, 0, 0
+    local releaseTicks, releaseDone = 0, false
+    local recoverTrack, recoverHeight
+    local flat = c.flatTerrainMode
+    local flatFloor = flat and (c.targetY+c.flatMinimumAboveTarget+c.aircraftDepth)
+    local clearedStart = not groundStart
+    local turnState = {}
+    local function enter(nextPhase, reason)
+        phase, phaseTicks, stable = nextPhase, 0, 0
+        print(nextPhase .. (reason and " - " .. reason or ""))
+    end
+    local function recover(s, reason, height)
+        recoverTrack, recoverHeight = s.track, math.max(altitude,height or altitude)
+        enter("RECOVER",reason)
+    end
+    local timer = os.startTimer(TICK)
+    local lastControl, maxControlGap = os.epoch("utc"), 0
+    while true do
+        local event, id = os.pullEventRaw()
+        if event == "terminate" then return "Manual control requested" end
+        if event == "char" and id:lower() == "a" then
+            if phase == "TAKEOFF" then return "Takeoff aborted. Manual control." end
+            if phase ~= "RECOVER" then recover(telemetry(c),"manual abort") end
+        elseif event == "timer" and id == timer then
+            local now = os.epoch("utc")
+            local gap = (now-lastControl)/1000
+            lastControl, maxControlGap = now, math.max(maxControlGap,gap)
+            survey.stats.maxControlGap = maxControlGap
+            local s = telemetry(c)
+            survey.position, survey.track, survey.speed, survey.phase = s.pos, s.track, s.speed, phase
+            phaseTicks, totalTicks = phaseTicks+1,totalTicks+1
+            if releaseTicks > 0 then
+                releaseTicks = releaseTicks-1
+                if releaseTicks == 0 then redstone.setOutput(c.outputs.release,false) end
+            end
+            local crossTrack = (s.pos.x-route.target.x)*route.approach.z - (s.pos.z-route.target.z)*route.approach.x
+            local beforeTarget = (route.target.x-s.pos.x)*route.approach.x + (route.target.z-s.pos.z)*route.approach.z
+            local targetDX, targetDZ = route.target.x-s.pos.x, route.target.z-s.pos.z
+            local targetDistance = length(targetDX,targetDZ)
+            local targetBearing = targetDistance > 0.01 and heading(targetDX,targetDZ) or s.track
+            local targetError = signedAngle(targetBearing-s.track)
+            local closingSpeed = targetDistance > 0.01 and
+                (targetDX*s.vel.x+targetDZ*s.vel.z)/targetDistance or 0
+            local desiredTrack, desiredPitch, bank, pull = route.startTrack, 0, 0, 0
+            local throttle = c.cruiseThrottle + c.throttleGain*(c.cruiseSpeed-s.speed)
+            local lookahead = advance(s.pos,direction(s.track),s.speed*c.controlDelay)
+            local localTop = flat and c.targetY or corridorTop(map,s.pos,lookahead,c.aircraftRadius)
+            local clearance = localTop and s.pos.y-c.aircraftDepth-localTop or -math.huge
+            local delayLoss = math.max(0,-s.vel.y)*c.controlDelay
+
+            if flat and s.pos.y > flatFloor then clearedStart = true end
+            if phase ~= "TAKEOFF" and phase ~= "RECOVER" then
+                if survey.stats.error then recover(s,"terrain scanner failed: " .. survey.stats.error)
+                elseif gap > c.controlDelay then recover(s,"flight control delayed")
+                elseif totalTicks*TICK >= c.flightTimeout then recover(s,"flight timeout")
+                elseif not localTop then recover(s,"outside surveyed terrain")
+                elseif flat and clearedStart and s.pos.y <= flatFloor+delayLoss then
+                    recover(s,"flat altitude floor",flatFloor+c.recoveryLoss+delayLoss)
+                elseif not flat and phase ~= "CLIMB" and clearance <= c.clearanceMargin+delayLoss then
+                    recover(s,"low terrain clearance",localTop+c.aircraftDepth+c.clearanceMargin)
+                end
+            end
+
+            if phase == "TAKEOFF" then
+                if survey.stats.error then return "Terrain scanner failed during takeoff: " .. survey.stats.error end
+                if gap > c.controlDelay then return "Flight control delayed during takeoff" end
+                if not localTop then return "Takeoff corridor outside surveyed terrain" end
+                if phaseTicks*TICK >= c.takeoffTimeout then return "Rotation speed not reached" end
+                throttle = 15
+                if s.speed >= c.rotationSpeed then enter("CLIMB"); desiredPitch = c.rotationPitch end
+            elseif phase == "CLIMB" then
+                throttle = 15
+                desiredPitch = s.pos.y < altitude-2*c.altitudeTolerance and (c.missionClimbPitch or c.climbPitch)
+                    or clamp((altitude-s.pos.y)*0.35-s.vel.y*0.6,-c.climbPitch,c.climbPitch)
+                if s.pos.y >= altitude-c.altitudeTolerance and clearance >= c.turnFloorMargin+c.clearanceMargin then
+                    enter("TURN")
+                    if c.flightOnly then desiredTrack = targetBearing end
+                end
+            elseif c.flightOnly and (phase == "TURN" or phase == "CRUISE") then
+                desiredPitch = clamp((altitude-s.pos.y)*0.35-s.vel.y*0.6,-c.climbPitch,c.climbPitch)
+                desiredTrack = targetBearing
+                local aligned = math.abs(targetError) <= c.trackTolerance and
+                    math.abs(s.roll) <= c.bankTolerance and math.abs(s.pos.y-altitude) <= c.altitudeTolerance and
+                    s.speed >= c.minDiveSpeed and s.speed <= c.maxDiveSpeed and closingSpeed > 0
+                if aligned then stable=stable+1 else stable=0 end
+                if phase == "TURN" and aligned then
+                    enter("CRUISE")
+                    stable=1
+                elseif phase == "CRUISE" and math.abs(targetError) > c.trackTolerance*(link and 1 or 2) then
+                    enter("TURN")
+                end
+                if targetDistance <= c.diveEntryDistance then
+                    if phase ~= "CRUISE" or stable < c.stableTicks then
+                        recover(s,"approach not stable at entry")
+                    else
+                        local recoveryEnd = advance(route.target,direction(targetBearing),
+                            c.recoveryDistance+c.maxDiveSpeed*c.controlDelay)
+                        local diveTop = flat and c.targetY or corridorTop(map,s.pos,recoveryEnd,c.aircraftRadius)
+                        if not diveTop then recover(s,"dive corridor not surveyed")
+                        elseif altitude <= (flat and flatFloor or diveTop+c.aircraftDepth+c.clearanceMargin)+c.recoveryLoss then
+                            recover(s,"dive corridor too high")
+                        else enter("DIVE") end
+                    end
+                end
+            elseif phase == "TURN" or phase == "ALIGN" then
+                desiredPitch = clamp((altitude-s.pos.y)*0.35-s.vel.y*0.6,-c.climbPitch,c.climbPitch)
+                local dx, dz = route.align.x-s.pos.x, route.align.z-s.pos.z
+                if phase == "TURN" and (length(dx,dz) <= c.waypointRadius or
+                    (beforeTarget <= c.diveEntryDistance+c.alignmentDistance and math.abs(crossTrack) < c.approachWidth)) then
+                    enter("ALIGN")
+                end
+                if phase == "TURN" then
+                    desiredTrack = heading(dx,dz)
+                else
+                    local correction = math.deg(math.atan2(crossTrack,math.max(c.waypointRadius,s.speed*2)))
+                    desiredTrack = c.approachHeading + clamp(correction,-35,35)
+                    if math.abs(crossTrack) <= c.approachWidth and
+                        math.abs(signedAngle(c.approachHeading-s.track)) <= c.trackTolerance and
+                        math.abs(s.roll) <= c.bankTolerance and math.abs(s.pos.y-altitude) <= c.altitudeTolerance and
+                        s.speed >= c.minDiveSpeed and s.speed <= c.maxDiveSpeed then stable = stable + 1 else stable = 0 end
+                    if beforeTarget <= c.diveEntryDistance then
+                        local diveTop = flat and c.targetY or corridorTop(map,route.entry,route.recovery,c.aircraftRadius)
+                        if not diveTop then recover(s,"dive corridor not surveyed")
+                        elseif altitude <= (flat and flatFloor or diveTop+c.aircraftDepth+c.clearanceMargin)+c.recoveryLoss then
+                            recover(s,"dive corridor too high")
+                        elseif stable >= c.stableTicks then enter("DIVE") else recover(s,"approach not stable at entry") end
+                    end
+                end
+            end
+
+            if phase == "DIVE" then
+                local reserve = c.recoveryDistance + s.speed*c.controlDelay
+                local endPoint = advance(s.pos,direction(s.track),reserve)
+                local top = flat and c.targetY or corridorTop(map,s.pos,endPoint,c.aircraftRadius)
+                local floor = top and (flat and flatFloor or top+c.aircraftDepth+c.clearanceMargin)+c.recoveryLoss+delayLoss
+                desiredTrack, desiredPitch, throttle = c.flightOnly and targetBearing or c.approachHeading, -c.divePitch, c.diveThrottle
+                if not floor or s.pos.y <= floor then recover(s,"pullout clearance limit",floor)
+                elseif s.speed < c.minDiveSpeed or s.speed > c.maxDiveSpeed then recover(s,"dive speed limit")
+                elseif (c.flightOnly and (targetDistance < 1 or closingSpeed <= 0)) or
+                    (not c.flightOnly and (beforeTarget <= 0 or math.abs(crossTrack) > c.approachWidth)) then
+                    recover(s,"approach missed")
+                elseif not c.flightOnly then
+                    local hit, ticks = predict(map,s,rack,FACING[c.rack.facing])
+                    if hit then
+                        local miss = length(hit.x-route.target.x,hit.z-route.target.z)
+                        if totalTicks % 5 == 0 or miss <= c.releaseTolerance then
+                            print(("Impact %.1f %.1f %.1f, %.1f blocks off, %dt"):format(hit.x,hit.y,hit.z,miss,ticks))
+                        end
+                        if not releaseDone and miss <= c.releaseTolerance and
+                            math.abs(signedAngle(c.approachHeading-s.track)) <= c.trackTolerance and
+                            math.abs(s.roll) <= c.bankTolerance and s.pitch <= -c.divePitch*0.5 and s.vel.y < 0 then
+                            releaseDone = true
+                            if c.releaseEnabled then
+                                redstone.setOutput(c.outputs.release,true)
+                                releaseTicks = c.pulseTicks
+                            end
+                            recover(s,c.releaseEnabled and "released" or "dry-run release",floor)
+                        end
+                    end
+                end
+            end
+
+            local quietRoll, slip
+            if phase == "RECOVER" then
+                desiredTrack, desiredPitch, throttle = recoverTrack, c.recoveryPitch, 15
+                if (flat or clearance >= c.clearanceMargin) and s.pos.y >= recoverHeight-c.altitudeTolerance
+                    and s.vel.y >= 0 and math.abs(s.roll) <= c.bankTolerance and releaseTicks == 0 then
+                    return "Recovery complete. Manual control."
+                end
+                if phaseTicks*TICK >= c.recoveryTimeout then return "Recovery timed out. Manual control." end
+            elseif phase == "TURN" or phase == "ALIGN" or phase == "CRUISE" then
+                local clearanceAuthority = clamp((clearance-c.clearanceMargin)/c.turnFloorMargin,0,1)
+                local bankLimit = c.maxBank
+                if link then
+                    bankLimit = math.min(65,c.maxBank)
+                    local usingTrack = s.speed >= 20
+                    local course = usingTrack and s.track or s.yaw
+                    bank, quietRoll = coordinatedBank(turnState,signedAngle(desiredTrack-course),usingTrack,gap,s,bankLimit)
+                    -- Match the north test at usable track speed while retaining altitude clearance limits.
+                    bank = bank * math.min(clamp((s.speed-15)/5,0,1),clearanceAuthority)
+                    if usingTrack then slip = signedAngle(s.track-s.yaw) end
+                    if phase == "TURN" then
+                        throttle = usingTrack and 8 or 15
+                        if math.abs(bank) > 10 then desiredPitch = 0 end
+                    end
+                else
+                    local authority = math.min(clamp((s.speed-c.minTurnSpeed)/5,0,1),clearanceAuthority)
+                    bank = clamp(signedAngle(desiredTrack-s.track)*0.85,-bankLimit,bankLimit)*authority
+                end
+                if bank*s.roll > 0 then
+                    pull = c.turnPull*clamp((math.min(math.abs(s.roll),math.abs(bank))-10)/(bankLimit-10),0,1)
+                end
+            elseif phase == "DIVE" then
+                bank = clamp(signedAngle(desiredTrack-s.track)*0.5,-c.bankTolerance,c.bankTolerance)
+            else
+                bank = clamp(signedAngle(desiredTrack-s.yaw)*0.5,-8,8)
+            end
+            local rudder
+            if link then
+                rudder = link.update(now,throttle,slip)
+                setControls(c,s,bank,desiredPitch,nil,pull,quietRoll)
+            else
+                setControls(c,s,bank,desiredPitch,throttle,pull)
+            end
+            if totalTicks % 20 == 0 then
+                print(("%s X %.0f Y %.0f Z %.0f spd %.1f vY %.1f track %.0f bank %.0f pitch %.0f clear %.0f")
+                    :format(phase,s.pos.x,s.pos.y,s.pos.z,s.speed,s.vel.y,s.track,s.roll,s.pitch,clearance))
+                if c.flightOnly and (phase == "TURN" or phase == "CRUISE" or phase == "DIVE") then
+                    print(("Target bearing %.0f track %.0f error %.0f dist %.0f")
+                        :format(targetBearing,s.track,targetError,targetDistance))
+                end
+                if link then
+                    print(("Nose %.0f track %.0f bank cmd %+.0f rudder %+.1f thr %d")
+                        :format(s.yaw,s.track,bank,rudder,math.floor(clamp(throttle,0,15)+0.5)))
+                end
+            end
+            timer = os.startTimer(TICK)
+        end
+    end
+end
+
+local function climbFromAir(c)
+    local out = c.outputs
+    local duration = c.airStartSeconds or 5
+    assert(AXES[c.forward], "Invalid aircraft forward axis")
+    assert(finite(duration) and duration >= TICK and duration <= 60, "Set airStartSeconds between 0.05 and 60")
+    assert(finite(c.climbPitch) and c.climbPitch > 0 and c.climbPitch <= 60, "Set a positive climbPitch")
+    local sides = {left=true,right=true,top=true,bottom=true,front=true,back=true}
+    assert(sides[out.throttle] and sides[out.pitchUp] and out.throttle ~= out.pitchUp
+        and out.release ~= out.throttle and out.release ~= out.pitchUp, "Check throttle and pitch-up wiring")
+    print(("Airborne climb for %.1f seconds. Press A or Ctrl+T to stop."):format(duration))
+    local ok, err = pcall(function()
+        local remaining = math.ceil(duration / TICK)
+        while remaining > 0 do
+            local s = telemetry(c)
+            local pitch = c.pitchGain*(c.climbPitch-s.pitch) - c.pitchDamping*s.pitchRate
+            redstone.setAnalogOutput(out.pitchUp,math.floor(clamp(pitch,0,15)+0.5))
+            redstone.setAnalogOutput(out.throttle,15)
+            local timer = os.startTimer(TICK)
+            while true do
+                local event, value = os.pullEventRaw()
+                if event == "terminate" or (event == "char" and value:lower() == "a") then return end
+                if event == "timer" and value == timer then break end
+            end
+            remaining = remaining - 1
+        end
+    end)
+    redstone.setAnalogOutput(out.pitchUp,0)
+    redstone.setAnalogOutput(out.throttle,0)
+    if not ok then error(err,0) end
+    print("Manual control.")
+end
+
+local function testTurn(c, side)
+    assert(side == "left" or side == "right", "Usage: autoPilotF6F turn left|right")
+    local start = telemetry(c)
+    local minSpeed = c.minTurnSpeed or 3
+    assert(start.speed >= minSpeed, ("Reach %.0f blocks/s before starting the turn"):format(minSpeed))
+    local target = start.track + (side == "right" and 90 or -90)
+    local stable = 0
+    local ok, result = pcall(function()
+        for tick = 1, 300 do
+            local s = telemetry(c)
+            local errorDeg = signedAngle(target-s.track)
+            local bank = clamp(errorDeg*1.15,-c.maxBank,c.maxBank)
+            local pull = 0
+            if bank*s.roll > 0 then
+                pull = c.turnPull*clamp((math.min(math.abs(s.roll),math.abs(bank))-10)/(c.maxBank-10),0,1)
+            end
+            local pitch = clamp((start.pos.y-s.pos.y)*0.35-s.vel.y*0.6,-c.climbPitch,c.climbPitch)
+            if math.abs(errorDeg) <= 6 and math.abs(s.roll) <= 8 then stable = stable+1 else stable = 0 end
+            if stable >= 8 then return "Turn complete" end
+            if s.speed < math.max(minSpeed,start.speed*0.65) then return "Turn stopped at the speed floor" end
+            if tick % 20 == 1 then
+                print(("Track error %.0f, bank %.0f, speed %.1f, altitude change %+.1f")
+                    :format(errorDeg,s.roll,s.speed,s.pos.y-start.pos.y))
+            end
+            setControls(c,s,bank,pitch,15,pull)
+            local timer = os.startTimer(TICK)
+            while true do
+                local event, value = os.pullEventRaw()
+                if event == "terminate" or (event == "char" and value:lower() == "a") then return "Turn stopped" end
+                if event == "timer" and value == timer then break end
+            end
+        end
+        return "Turn timed out after 15 seconds"
+    end)
+    for _, name in ipairs({"rollLeft","rollRight","pitchUp","pitchDown","throttle"}) do
+        redstone.setAnalogOutput(c.outputs[name],0)
+    end
+    if not ok then error(result,0) end
+    print(result .. ". Manual control.")
+end
+
+local function recordFlight(c, duration)
+    local seconds = duration == nil and 60 or tonumber(duration)
+    assert(finite(seconds) and seconds >= 1 and seconds <= 600, "Usage: autoPilotF6F record [1-600 seconds]")
+    local epoch = os.epoch("utc")
+    local name = "f6f_manual_flight_" .. epoch .. ".csv"
+    local file = assert(fs.open(name,"w"))
+    local start = os.clock()
+    local ok, err = pcall(function()
+        file.writeLine("time,x,y,z,vx,vy,vz,speed,track,yaw,pitch,roll,omega_x,omega_y,omega_z")
+        print("Recording to " .. name .. ". Press Ctrl+T to finish early.")
+        while os.clock()-start < seconds do
+            local s = telemetry(c)
+            file.writeLine(("%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.5f,%.5f,%.5f")
+                :format(os.clock()-start,s.pos.x,s.pos.y,s.pos.z,s.vel.x,s.vel.y,s.vel.z,s.speed,
+                    s.track,s.yaw,s.pitch,s.roll,s.omega.x,s.omega.y,s.omega.z))
+            local timer = os.startTimer(TICK)
+            while true do
+                local event, value = os.pullEventRaw()
+                if event == "terminate" then return end
+                if event == "timer" and value == timer then break end
+            end
+        end
+    end)
+    file.close()
+    if not ok then error(err,0) end
+    print("Saved " .. name)
+end
+
+local function main(mode, side)
+    mode = mode or "climb"
+    assert(mode == "climb" or mode == "turn" or mode == "record" or mode == "mission" or mode == "survey" or mode == "inspect" or mode == "clearcache",
+        "Usage: autoPilotF6F [climb|turn left|turn right|record seconds|mission|survey|inspect|clearcache]")
+    if mode == "clearcache" then
+        if fs.exists(CACHE_ROOT) then fs.delete(CACHE_ROOT) end
+        print("F6F terrain cache cleared")
+        return
+    end
+    assert(ship,"Run on the onboard F6F computer with CC:VS")
+    local path = fs.combine(fs.getDir(shell.getRunningProgram()),"autoPilotF6F.config.lua")
+    local c = assert(loadfile(path))()
+    if mode == "climb" then return climbFromAir(c) end
+    if mode == "turn" then return testTurn(c,side) end
+    if mode == "record" then return recordFlight(c,side) end
+    assert(commands,"This mode requires the onboard Command Computer")
+    if mode == "inspect" then
+        assert(AXES[c.forward],"Invalid aircraft forward axis")
+        local s = telemetry(c)
+        local x,y,z = commands.getBlockPosition()
+        print(("Ship centre %.1f %.1f %.1f  Heading %.1f  Pitch %.1f  Bank %.1f  Speed %.1f")
+            :format(s.pos.x,s.pos.y,s.pos.z,s.yaw,s.pitch,s.roll,s.speed))
+        print(("Command Computer in shipyard: %d %d %d"):format(x,y,z))
+        return
+    end
+    validate(c,mode == "survey")
+    if mode ~= "survey" and c.releaseEnabled then
+        assert(type(c.rack.block) == "string" and c.rack.block:match("^[%w_.-]+:[%w_./-]+$"),
+            "Set rack.block to the Warium bomb block registry ID")
+    end
+    if mode ~= "survey" then clearOutputs(c) end
+    local link
+    local ok, message = pcall(function()
+        local start = telemetry(c)
+        local route = routeFor(c,start.pos,start.track)
+        local flat = c.flatTerrainMode and mode ~= "survey"
+        local survey, map, altitude
+        if flat then
+            survey={stats={started=os.epoch("utc"),scanned=0,cached=0}}
+            map={}
+            altitude=c.targetY+c.approachHeight
+            assert(altitude > c.targetY+c.flatMinimumAboveTarget+c.aircraftDepth+c.recoveryLoss,
+                "Approach altitude must exceed flat floor and recovery reserve")
+            print(("FLAT MODE: obstacle detection OFF. Assumed surface Y %.0f, minimum underside Y %.0f")
+                :format(c.targetY,c.targetY+c.flatMinimumAboveTarget))
+            print(("Approach Y %.0f. Verify the runway and route are clear."):format(altitude))
+        else
+            survey=surveyCache(c)
+            print("Terrain cache may be stale after world changes; use clearcache to refresh.")
+            print("Sampling route and scanning initial flight corridor...")
+            local highest=initialSurvey(c,route,survey)
+            map=survey.map
+            local targetY=columnTop(map,c.targetX,c.targetZ)
+            assert(finite(targetY),"The target column has no surveyed surface")
+            altitude=math.max(math.max(targetY,c.targetY or targetY)+c.approachHeight,
+                highest+c.surveyEstimateMargin+c.aircraftDepth)
+            assert(altitude+c.altitudeTolerance < c.maxY, "Estimated approach altitude exceeds the survey ceiling")
+            print(("Target Y %d, sampled max Y %d, estimated approach Y %.1f (obstacles may be missed)")
+                :format(targetY,highest,altitude))
+            if mode == "survey" then return "Initial survey complete; cache saved" end
+        end
+        local rack
+        if not c.flightOnly then
+            local x,y,z = commands.getBlockPosition()
+            rack = {x=x+c.rack.x,y=y+c.rack.y,z=z+c.rack.z}
+            verifyRack(c,rack)
+        end
+        if c.releaseEnabled then
+            print("Type RELEASE to start the enabled test pass.")
+            if read() ~= "RELEASE" then return "Start cancelled" end
+            if rack then verifyRack(c,rack) end
+        end
+        local current = telemetry(c)
+        route = routeFor(c,current.pos,current.track)
+        local groundStart
+        if flat then
+            groundStart=current.speed < 3 and math.abs(current.vel.y) < 1
+            if not groundStart then
+                assert(current.pos.y-c.aircraftDepth > c.targetY+c.flatMinimumAboveTarget,
+                    "Airborne start is below the flat-mode altitude floor")
+            end
+        else
+            local lookahead=advance(current.pos,direction(current.track),current.speed*c.controlDelay)
+            for _,cell in ipairs(survey.needed(current.pos,lookahead,c.aircraftRadius)) do
+                survey.scan(cell.x,cell.z)
+            end
+            current=telemetry(c)
+            lookahead=advance(current.pos,direction(current.track),current.speed*c.controlDelay)
+            local initialTop=corridorTop(map,current.pos,lookahead,c.aircraftRadius)
+            assert(initialTop, "Initial flight corridor is unsurveyed; retry when the aircraft is stationary")
+            local clearance=current.pos.y-c.aircraftDepth-initialTop
+            groundStart=clearance <= c.clearanceMargin and current.speed < 3 and math.abs(current.vel.y) < 1
+            assert(groundStart or clearance > c.clearanceMargin,
+                "Aircraft moving too low over terrain for an airborne start")
+        end
+        if groundStart then print("Ground start: verify runway ahead is clear.") end
+        route=routeFor(c,current.pos,current.track)
+        print("Press A to abort and recover. Ctrl+T returns manual control immediately.")
+        print(groundStart and "TAKEOFF" or "CLIMB")
+        if c.remoteComputer ~= nil then
+            link = remoteLink(c.remoteComputer)
+            print("Remote throttle and rudder on ROM " .. c.remoteComputer)
+        end
+        local message
+        local function scanner()
+            while true do
+                local ok,err=pcall(function()
+                    local s=telemetry(c)
+                    local forward=advance(s.pos,direction(s.track),math.max(32,s.speed*c.surveyLookaheadSeconds))
+                    local todo=survey.needed(s.pos,forward,c.aircraftRadius)
+                    if #todo==0 and c.flightOnly then
+                        local dx,dz=route.target.x-s.pos.x,route.target.z-s.pos.z
+                        local bearing=length(dx,dz)>0.01 and heading(dx,dz) or s.track
+                        local finish=advance(route.target,direction(bearing),c.recoveryDistance+c.maxDiveSpeed*c.controlDelay)
+                        todo=survey.needed(s.pos,finish,c.aircraftRadius)
+                    elseif #todo==0 then todo=survey.needed(route.entry,route.recovery,c.aircraftRadius) end
+                    if #todo==0 and not c.flightOnly then todo=survey.needed(route.align,route.entry,c.aircraftRadius) end
+                    if #todo>0 then survey.scan(todo[1].x,todo[1].z) end
+                end)
+                if not ok then
+                    survey.stats.error=tostring(err)
+                    print("Terrain scan failed: " .. survey.stats.error)
+                    while true do sleep(1) end
+                end
+                sleep(TICK)
+            end
+        end
+        local ok,err=pcall(function()
+            if flat then
+                message=runFlight(c,route,map,rack,altitude,survey,groundStart,link)
+            else
+                parallel.waitForAny(function() message=runFlight(c,route,map,rack,altitude,survey,groundStart,link) end,scanner)
+            end
+        end)
+        if not flat then survey.cleanup() end
+        local elapsed=math.max(0.001,(os.epoch("utc")-survey.stats.started)/1000)
+        print(("Terrain scans %d, cached %d, elapsed %.1fs, max control gap %.2fs")
+            :format(survey.stats.scanned,survey.stats.cached,elapsed,survey.stats.maxControlGap or 0))
+        if not ok then error(err,0) end
+        return message
+    end)
+    if mode ~= "survey" then clearOutputs(c) end
+    if link then link.close() end
+    if not ok then error(message,0) end
+    print(message)
+end
+
+main(...)
