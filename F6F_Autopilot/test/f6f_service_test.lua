@@ -143,6 +143,7 @@ local function runDispatcher(mode)
             if command:match("^tellraw Tester F6F coordinate") then scores.f6f_go=1; return true end
             if command:match("^tellraw Tester Recovered") then announced=true; return true end
             local action,position=command:match("^forceload (%w+) (.+)$")
+            assert(not action or mode ~= "existing","Existing mode issued a chunk ticket command")
             if action=="query" then return tickets[position] == true end
             if action=="add" then tickets[position]=true; return true end
             if action=="remove" then tickets[position]=nil; removed=removed+1; return true end
@@ -161,13 +162,17 @@ local function runDispatcher(mode)
                 teleported=true
                 return true
             end
+            if command:match("^vs set%-static") then assert(mode ~= "existing","Existing mode changed the ship hold") end
             local field,value=command:match("^data modify storage f6f:coordinate_service ([%w_.]+) set value '(.+)'$")
             if field then
                 storage[field]=value
                 local request=value:match("^1|([^|]+)")
                 if field:match("assignment$") then
                     local status="ships.s"..selected..".status"
-                    if value:find("|prepare|",1,true) then storage[status]=request.."|ready|"..time end
+                    if value:find("|prepare|",1,true) then
+                        assert(mode ~= "existing","Existing mode requested launch preparation")
+                        storage[status]=request.."|ready|"..time
+                    end
                     if value:find("|launch|",1,true) then
                         assert(teleported == (mode ~= "existing"))
                         storage[status]=request.."|recovered|1|152|3"
@@ -176,7 +181,7 @@ local function runDispatcher(mode)
                 return true
             end
             field=command:match("^data get storage f6f:coordinate_service ([%w_.]+)$")
-            if field=="ships.s101.position" then return true,{"value: '"..time.."|0|14|-120'"} end
+            assert(field ~= "ships.s101.position","Existing mode looked up a position")
             if field then return storage[field] ~= nil,{"value: '"..(storage[field] or "").."'"} end
             field=command:match("^data remove storage f6f:coordinate_service ([%w_.]+)$")
             if field then storage[field]=nil; return true end
@@ -207,7 +212,7 @@ local function runDispatcher(mode)
     setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)(mode,selected)
     assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
     assert(announced and teleported == (mode ~= "existing") and ((mode=="existing") ~= placed)
-        and not next(tickets) and removed>0,
+        and not next(tickets) and (mode=="existing" or removed>0),
         ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
             tostring(mode),tostring(placed),tostring(teleported),tostring(announced),removed))
 end

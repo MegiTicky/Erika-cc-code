@@ -1424,7 +1424,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.coordinate = point
         c.targetX, c.targetY, c.targetZ = math.floor(point.x), point.y-1, math.floor(point.z)
         c.flightOnly, c.flatTerrainMode = true, true
-        c.approachHeading = production.heading
+        if not production.existing then c.approachHeading = production.heading end
     end
     if mode == "climb" then return climbFromAir(c) end
     if mode == "turn" then return testTurn(c,side) end
@@ -1543,7 +1543,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         end
         if production then
             link = production.link
-            production.awaitLaunch()
+            if not production.existing then production.awaitLaunch() end
         end
         local current = telemetry(c)
         if production and not production.existing then

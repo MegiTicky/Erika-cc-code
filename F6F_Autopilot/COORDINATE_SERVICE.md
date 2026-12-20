@@ -14,13 +14,14 @@ dispatcher writes `/f6f-dispatch.state` and its backup.
 
 For the first test, stage the F6F on a clear runway facing down it, or start
 while it is already flying. Start both ROMs and find the ship ID from
-`ship.getId()` or the VS ship list. Use ROM release `f6f-v0.1.5` or later.
+`ship.getId()` or the VS ship list. Use ROM release `f6f-v0.1.6` or later.
 
 ```text
 f6f/f6fDispatch existing <ship-id>
 ```
 
 This mode starts from the aircraft’s current position, heading and velocity.
+Leave the existing aircraft free to move with normal ship physics.
 The autopilot uses its runway takeoff for a stationary ground start and
 enters CLIMB for an airborne start. The controller uses flat terrain mode
 with the selected coordinate's elevation, so check the runway and flight

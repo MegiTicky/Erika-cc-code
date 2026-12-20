@@ -152,8 +152,10 @@ local function runMain()
                 status("Tail paired. On standby for coordinate request.")
                 local request = service.assignment(service.get(owned..".assignment"),service.now())
                 local previous = service.get(owned..".status")
-                if request and request.phase == "prepare" and (request.existing or ship.getName() == request.id)
-                    and (not previous or previous[1] ~= request.id or previous[2] == "preparing" or previous[2] == "ready") then
+                local ready = request and (request.existing and request.phase == "launch"
+                    or not request.existing and request.phase == "prepare" and ship.getName() == request.id)
+                if ready and (not previous or previous[1] ~= request.id
+                    or not request.existing and (previous[2] == "preparing" or previous[2] == "ready")) then
                     service.set(owned..".status",request.id,"preparing")
                     status("Preparing coordinate flight.")
                     local outcome

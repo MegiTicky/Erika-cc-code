@@ -160,23 +160,8 @@ end
 
 local function prepare()
     if job.existing then
-        local centerX,_,centerZ = commands.getBlockPosition()
-        local pos = reportedPosition(job.existing) or nearby(centerX,centerZ,9999)[job.existing]
-        if not pos then
-            job.positionDeadline = job.positionDeadline or service.now()+12000
-            if service.now() > job.positionDeadline then
-                finish("No position from the selected F6F. Check its ship ID and that the onboard main ROM is running.")
-            end
-            return
-        end
-        local x,y,z = math.floor(pos.x),math.floor(pos.y),math.floor(pos.z)
-        assert(inArea(x,z,64),"Existing F6F is outside the launch area")
-        local dx,dz = job.target.x-x,job.target.z-z
-        assert(dx ~= 0 or dz ~= 0,"Choose a coordinate horizontally offset from the F6F")
-        leaseAround(x,z)
-        job.spawn, job.ship, job.heading = {x=x,y=y,z=z},job.existing,service.heading(dx,dz)
-        setPhase("booting")
-        assign("prepare")
+        job.ship, job.heading = job.existing, 0
+        setPhase("dispatching")
         return
     end
     if not radar then return finish("Automatic VMod spawning needs a radar to confirm the new ship. Existing mode works without one.") end
@@ -228,11 +213,9 @@ local function launch(status)
     setPhase("launching")
     local selector = "@v[id="..job.ship..",limit=1]"
     assert(run("vs set-static "..selector.." false"),"Could not release static hold")
-    if not job.existing then
-        assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
-            selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
-            math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
-    end
+    assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
+        selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
+        math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
     assign("launch")
     setPhase("in_flight")
 end
@@ -260,18 +243,21 @@ local function worker()
         return finish((job.success and "Recovered. Manual control." or "F6F stopped.")..
             " Last position "..table.concat(status,", ",3))
     end
+    if job.existing and (job.phase == "dispatching" or job.phase == "booting") then
+        if not status or job.phase == "booting" then assign("launch") end
+        setPhase("in_flight")
+        return
+    end
     if job.phase == "booting" then
         -- VMod can unfreeze after placement, so reassert the hold during boot.
-        if not job.existing then
-            assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
-        end
+        assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
         local pending = service.get("ships.s"..job.ship..".assignment")
         if not pending or pending[2] ~= job.id then assign("prepare") end
         return launch(status)
     end
     -- An interrupted launch is never repeated. If the aircraft was released, track it.
     local last = job.last or job.spawn
-    local pos = reportedPosition(job.ship) or nearby(last.x,last.z,140)[job.ship]
+    local pos = not job.existing and (reportedPosition(job.ship) or (last and nearby(last.x,last.z,140)[job.ship]))
     if pos then
         job.last = pos
         local key = math.floor(pos.x/16)..":"..math.floor(pos.z/16)
