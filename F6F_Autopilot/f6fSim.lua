@@ -54,6 +54,11 @@ local function readRun(path)
                 if x then
                     run.target = {x=tonumber(x),y=tonumber(y),z=tonumber(z),tolerance=tonumber(tolerance)}
                 end
+                x,y,z = decision:match("^Stationary ship profile at X ([-%d.]+) Y ([-%d.]+) Z ([-%d.]+)$")
+                if x then
+                    run.coordinate = true
+                    run.target.x,run.target.y,run.target.z = tonumber(x),tonumber(y),tonumber(z)
+                end
                 local id,minX,maxX,minZ,maxZ,deckY = decision:match(
                     "^Radar deck ship (%d+), minX ([^,]+), maxX ([^,]+), minZ ([^,]+), maxZ ([^,]+), deckY (%S+)$")
                 if id then
@@ -107,7 +112,7 @@ local function readRun(path)
     end
     file:close()
     local rows = run.rows
-    assert(#rows >= 2 and (rows[1].radar or run.fixedPitch and run.target),
+    assert(#rows >= 2 and (rows[1].radar or (run.fixedPitch or run.coordinate) and run.target),
         "Expected a steep dive CSV with flight samples: " .. name)
     run.groundStart = rows[1].phase == "TAKEOFF"
     run.liftoff = run.groundStart and #rows+1 or 1
@@ -235,7 +240,8 @@ local function simulate(run, controller, fit)
         c.targetX, c.targetY, c.targetZ = target.x-0.5,target.y-1,target.z-0.5
         c.releaseTolerance = target.tolerance
         if run.coordinate then
-            c.coordinate, c.approachHeading = target, rows[1].track
+            c.coordinate = target
+            radar = {fixed=true,position=target}
         end
     end
     if fit then
@@ -313,7 +319,7 @@ local function simulate(run, controller, fit)
                 current = advance(fit,current,getControls(),row.physicsDt)
                 current.time = row.time
             end
-            if radar then
+            if radar and not radar.fixed then
                 updateRadar(row.radar)
             end
             return "timer",1

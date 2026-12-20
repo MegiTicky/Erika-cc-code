@@ -717,11 +717,13 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             local targetAvailable = true
             local radarSnapshot
-            if radarTarget and (c.dryRun or deckProfile) then
+            if radarTarget and not radarTarget.fixed and (c.dryRun or deckProfile) then
                 radarSnapshot = {id=radarTarget.id,position=radarTarget.position,sampledAt=radarTarget.sampledAt,
                     available=radarTarget.available,rotation=radarTarget.rotation,scale=radarTarget.scale,size=radarTarget.size}
             end
-            if radarTarget and not releaseDone and (phase ~= "RECOVER" or retryPending) then
+            if radarTarget and radarTarget.fixed then
+                route.target = radarTarget.position
+            elseif radarTarget and not releaseDone and (phase ~= "RECOVER" or retryPending) then
                 local age = now-radarTarget.sampledAt
                 targetAvailable = radarTarget.available and age >= 0 and age < RADAR_FIX_MAX_AGE_MS
                 if targetAvailable then updateShipMotion(shipMotion,radarTarget)
@@ -1417,7 +1419,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.trial = trial
     end
     if dropProfile == "dive" and smallBombDrop then c.smallBombLevelDrop = false end
-    if steepDive then configureSteepDive(c,radarShipId) end
+    if steepDive then configureSteepDive(c,radarShipId or production) end
     if production then
         local point = production.coordinate
         assert(finite(point.x) and finite(point.y) and finite(point.z), "Invalid coordinate")
@@ -1466,6 +1468,8 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         local problem = scanRadarTarget(radar,radarTarget)
         assert(not problem, "Ship " .. radarShipId .. ": " .. tostring(problem))
         assert(os.epoch("utc")-radarTarget.sampledAt < RADAR_FIX_MAX_AGE_MS, "Initial radar fix expired")
+    elseif production then
+        radarTarget = {fixed=true,position=c.coordinate}
     end
     if mode ~= "survey" then clearOutputs(c) end
     local link, log, closeLog, logStart
@@ -1474,7 +1478,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
             log, closeLog, logStart = openDropLog(dryRun)
             if dryRun then
                 assert(log,"Dry run requires a writable flight log")
-                log(0,"START",(radarTarget and "Radar" or "Fixed-coordinate") .. " dry run. Release output disabled.")
+                log(0,"START",(radarShipId and "Radar" or "Fixed-coordinate") .. " dry run. Release output disabled.")
                 if trial then log(0,"START","Trial controller: radar_pd") end
             end
             if log then
@@ -1482,7 +1486,9 @@ local function main(mode, side, dropProfile, diveStyle, extra)
                 log(0,"START",("%s drop, target X %.1f Z %.1f, impact surface Y %.0f, tolerance %.1f blocks")
                     :format(steepDive and "Steep dive" or (c.smallBombLevelDrop and "Level" or "Dive"),
                         target.x,target.z,target.y,c.releaseTolerance))
-                if radarTarget then
+                if production then
+                    log(0,"START",("Stationary ship profile at X %.5f Y %.5f Z %.5f"):format(target.x,target.y,target.z))
+                elseif radarTarget then
                     log(0,"START","Radar ship travel prediction enabled")
                     local deck = c.radarShipDecks and c.radarShipDecks[radarTarget.id]
                     if deck then
@@ -1587,7 +1593,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         print("Press A to abort and recover. Ctrl+T returns manual control immediately.")
         print(groundStart and "TAKEOFF" or "CLIMB")
         if smallBombDrop then
-            if radarTarget then
+            if radarShipId then
                 print(("Small Bomb test: %s output, tracking ship %s"):format(c.outputs.release,radarTarget.id))
             else
                 print(("Small Bomb test: %s output, flat impact surface Y %.0f"):format(c.outputs.release,c.targetY+1))
@@ -1672,7 +1678,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
                         end
                     end
                 end
-                if radarTarget then workers[#workers+1] = updateTarget end
+                if radarShipId then workers[#workers+1] = updateTarget end
                 if c.bombRecorder then workers[#workers+1] = bombWorker end
                 if #workers == 1 then workers[1]() else parallel.waitForAny((table.unpack or unpack)(workers)) end
             else

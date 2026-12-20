@@ -184,7 +184,8 @@ local function retryFixture(options,config)
     local rows = {}
     local function flightSample(row,range,height,track,vertical,pitch,bank,offset)
         row.range,row.y = range,height
-        row.x,row.z = row.radar.position.x+(offset or 0),row.radar.position.z-range
+        local point = row.radar and row.radar.position or origin
+        row.x,row.z = point.x+(offset or 0),point.z-range
         row.speed,row.vy = 40,vertical
         row.track,row.heading,row.pitch,row.bank = track,track,pitch,bank
         row.vx,row.vz = -row.speed*math.sin(math.rad(track)),row.speed*math.cos(math.rad(track))
@@ -232,7 +233,12 @@ local function retryFixture(options,config)
         end
         return flightSample(row,range-2,altitude,0,0,0,0)
     end
-    return {name=options.name,rows=rows,offset=8,simulateShipTravel=true,dryRun=not options.latch,
+    if options.coordinate then
+        for _,row in ipairs(rows) do row.radar = nil end
+        origin.tolerance = config.releaseTolerance
+    end
+    return {name=options.name,rows=rows,offset=8,simulateShipTravel=not options.coordinate,dryRun=not options.latch,
+        coordinate=options.coordinate,target=options.coordinate and origin or nil,
         deckProfile=options.deckProfile,script=script,event=event}
 end
 
@@ -245,7 +251,7 @@ function trials.coordinate(controller,simulate,describe)
         row.radar = nil
         row.x,row.y,row.z = point.x,config.spawnY,point.z-config.spawnRadius
     end
-    base.target,base.coordinate,base.fixedPitch = point,true,35
+    base.target,base.coordinate,base.offset = point,true,8
     base.script = function(row,previous)
         local phase = previous and previous.data.commandPhase or "CLIMB"
         local range = previous and previous.data.distance-2 or config.spawnRadius
@@ -272,15 +278,34 @@ function trials.coordinate(controller,simulate,describe)
             row.vz = row.speed
             return row
         end
-        return airborneScript(row,previous)
+        local sample = airborneScript(row,previous)
+        if row.tick <= 12 then sample.y = point.y+7 end
+        return sample
     end
     local ground = simulate(base,controller)
     assert(ground.events[1].phase == "TAKEOFF" and ground.rows[1].data.throttle == 15,
         "Ground coordinate mission did not start its takeoff roll")
     local groundSummary = describe("Runway fixed-coordinate start",ground)
+    local peakClimb = 0
+    for _,sample in ipairs(ground.rows) do
+        if sample.phase == "CLIMB" then peakClimb = math.max(peakClimb,sample.data.pitch) end
+    end
+    assert(peakClimb == 45,"Coordinate climb did not use the stationary ship pitch limit")
     assert(groundSummary.dive and ground.result == "Recovery complete. Manual control." and ground.virtualPulses == 0,
         "Ground coordinate mission did not recover with release disabled")
-    print("Deterministic fixed-coordinate flight passed.")
+    print(("    peak climb command %.0f degrees"):format(peakClimb))
+    for _,scenario in ipairs({
+        {name="coordinate retry after pullout",coordinate=true,pullout=true,attempts=2,drop=true},
+        {name="coordinate attempt limit",coordinate=true,reject=true,attempts=3},
+    }) do
+        local retry = simulate(retryFixture(scenario,dofile("autoPilotF6F.config.lua")),controller)
+        local result = describe(scenario.name,retry)
+        assert(#result.attempts == scenario.attempts and retry.result == "Recovery complete. Manual control.",
+            "Coordinate retry did not complete")
+        assert((result.drop ~= nil) == (scenario.drop == true) and retry.virtualPulses == 0,
+            "Unexpected coordinate retry release result")
+    end
+    print("Deterministic fixed-coordinate flights and retries passed.")
 end
 
 function trials.retry(controller,simulate,describe)
