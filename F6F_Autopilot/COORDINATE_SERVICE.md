@@ -1,8 +1,8 @@
 # F6F coordinate flight service
 
-The acceptance build runs coordinate flights with release disabled. Disconnect
-the release wire on the test aircraft before booting either ROM. A recovered
-aircraft stays in the world and the service reports its last coordinates.
+Coordinate flights activate the bomb release output when the prediction and
+flight checks pass. A recovered aircraft stays in the world and the service
+reports its last coordinates.
 
 ## Ground Command Computer
 

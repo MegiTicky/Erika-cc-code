@@ -355,7 +355,7 @@ local function playerTick(player)
                 phase="accepted",expiry=acceptedAt+240000,existing=existing or nil}
             save()
             sessions[player] = nil
-            tell(player,{text="F6F preparing. Release disabled.",color="green"})
+            tell(player,{text="F6F preparing. Bomb release enabled.",color="green"})
         end
     elseif score(player,objectives.use) > 0 then
         clear(player,objectives.use)

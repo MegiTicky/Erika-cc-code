@@ -296,13 +296,14 @@ function trials.coordinate(controller,simulate,describe)
     print(("    peak climb command %.0f degrees"):format(peakClimb))
     for _,scenario in ipairs({
         {name="coordinate retry after pullout",coordinate=true,pullout=true,attempts=2,drop=true},
+        {name="coordinate physical release after retry",coordinate=true,pullout=true,attempts=2,drop=true,latch=true},
         {name="coordinate attempt limit",coordinate=true,reject=true,attempts=3},
     }) do
         local retry = simulate(retryFixture(scenario,dofile("autoPilotF6F.config.lua")),controller)
         local result = describe(scenario.name,retry)
         assert(#result.attempts == scenario.attempts and retry.result == "Recovery complete. Manual control.",
             "Coordinate retry did not complete")
-        assert((result.drop ~= nil) == (scenario.drop == true) and retry.virtualPulses == 0,
+        assert((result.drop ~= nil) == (scenario.drop == true) and retry.virtualPulses == (scenario.latch and 1 or 0),
             "Unexpected coordinate retry release result")
     end
     print("Deterministic fixed-coordinate flights and retries passed.")

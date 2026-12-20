@@ -1011,8 +1011,9 @@ romEnv.loadfile = function(path)
     return missionEnv.loadfile(path)
 end
 local romMission = setfenv(assert(loadfile("autoPilotF6F.lua")),romEnv)
-local romOk, romError = pcall(romMission,{coordinate={x=3,y=18,z=50},heading=0,programDir="/f6f/bundle"})
-assert(not romOk and tostring(romError):find("requires a writable flight log",1,true),tostring(romError))
+local romOk, romError = pcall(romMission,{coordinate={x=3,y=18,z=50},heading=0,programDir="/f6f/bundle",
+    awaitLaunch=function() error("ROM preparation reached") end})
+assert(not romOk and tostring(romError):find("ROM preparation reached",1,true),tostring(romError))
 assert(configRequested == "/f6f/bundle/autoPilotF6F.config.lua")
 print("F6F terrain cache, flat mission, dive, radar tracking, and recovery tests passed")
 

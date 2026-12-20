@@ -72,11 +72,13 @@ local function validate(c, surveying)
     if surveying then return end
     assert(type(c.releaseEnabled) == "boolean", "Set releaseEnabled to true or false")
     if c.flatTerrainMode then
-        assert(c.flightOnly and not c.releaseEnabled, "Flat terrain mode requires flightOnly and release disabled")
+        assert(c.flightOnly and (not c.releaseEnabled or c.coordinate),
+            "Flat terrain release requires a coordinate mission")
         assert(finite(c.targetY), "Flat terrain mode requires targetY")
         number("flatMinimumAboveTarget", 1, 384)
     end
-    assert(not c.flightOnly or not c.releaseEnabled, "Flight-only mode requires releaseEnabled = false")
+    assert(not c.flightOnly or not c.releaseEnabled or c.coordinate,
+        "Flight-only release requires a coordinate mission")
     assert(type(c.rack) == "table" and FACING[c.rack.facing], "Invalid Warium rack facing")
     for _, axis in ipairs({"x", "y", "z"}) do
         local n = c.rack[axis]
@@ -1426,6 +1428,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.coordinate = point
         c.targetX, c.targetY, c.targetZ = math.floor(point.x), point.y-1, math.floor(point.z)
         c.flightOnly, c.flatTerrainMode = true, true
+        c.dryRun, c.releaseEnabled, dryRun = false, true, false
         if not production.existing then c.approachHeading = production.heading end
     end
     if mode == "climb" then return climbFromAir(c) end
@@ -1542,7 +1545,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
             rack = {x=x+c.rack.x,y=y+c.rack.y,z=z+c.rack.z}
             verifyRack(c,rack)
         end
-        if c.releaseEnabled then
+        if c.releaseEnabled and not production then
             print("Type RELEASE to start the enabled test pass.")
             if read() ~= "RELEASE" then return "Start cancelled" end
             if rack then verifyRack(c,rack) end
