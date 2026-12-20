@@ -87,6 +87,81 @@ end)
 
 print("F6F coordinate raycast, assignment and isolated tail watchdog tests passed")
 
+-- Exercise both ROMs across the takeoff-to-climb power change. Deliver
+-- modem messages synchronously so a lost ACK here cannot be network lag.
+local function testClimbLink()
+    local now, power, lastAck = 1000, 0, 0
+    local radio, tail
+    local function deliver(receiver, channel, reply, packet)
+        local ok, message = coroutine.resume(receiver,"modem_message","right",channel,reply,packet)
+        assert(ok,message)
+    end
+    local function environment(role)
+        local env = setmetatable({}, {__index=_G})
+        env.ship = {getId=function() return 13 end}
+        env.fs = {getDir=function() return "" end,combine=function(_,name) return name end}
+        env.shell = {getRunningProgram=function() return "f6fRom.lua" end}
+        env.os = {epoch=function() return now end,startTimer=function() return 1 end,
+            pullEventRaw=coroutine.yield,pullEvent=function() return coroutine.yield() end}
+        env.print = function() end
+        env.redstone = {setAnalogOutput=function(_,value) if role=="tail" then power=value end end}
+        env.peripheral = {call=function() end,wrap=function() return {
+            open=function() end,close=function() end,
+            transmit=function(channel,reply,packet)
+                if packet.kind=="ack" then lastAck=packet.sequence end
+                deliver(role=="main" and tail or radio,channel,reply,packet)
+            end,
+        } end}
+        env.loadfile = function(name) return setfenv(assert(loadfile(name)),env) end
+        env.pcall = function(fn,...) return true,fn(...) end
+        return env
+    end
+    local main = environment("main")
+    local receiver = environment("tail")
+    tail = coroutine.create(function() receiver.loadfile("f6fRom.lua")("tail","test") end)
+    assert(coroutine.resume(tail))
+    main.parallel = {waitForAny=function(loop,listen)
+        radio = coroutine.create(listen)
+        assert(coroutine.resume(radio))
+        loop()
+    end}
+    main.commands = {exec=function(command)
+        if command:find(".assignment",1,true) then
+            return true,{'data "1|f6f_13|60000|4700|18|5609|0|launch|existing"'}
+        end
+        return true,{}
+    end}
+    main.sleep = function(seconds) now=now+seconds*1000 end
+    local loadProgram = main.loadfile
+    local config = loadProgram("autoPilotF6F.config.lua")()
+    local checked = false
+    main.loadfile = function(name)
+        if name ~= "autoPilotF6F.lua" then return loadProgram(name) end
+        return function(flight)
+            flight.onTakeoff()
+            flight.link.update(now,15,0)
+            flight.onAirborne()
+            local before = lastAck
+            for i=1,12 do
+                now = now+100
+                local demand = config.cruiseThrottle+config.throttleGain*(config.cruiseSpeed-33.8)
+                flight.link.update(now,demand,0)
+            end
+            assert(lastAck==before+12 and power==15,"Tail must acknowledge every climb command")
+            now=now+100
+            flight.link.update(now,-2,0)
+            assert(lastAck==before+13 and power==0)
+            checked=true
+            coroutine.yield()
+        end
+    end
+    local mission = coroutine.create(function() main.loadfile("f6fRom.lua")("main","test") end)
+    local ok,err = coroutine.resume(mission)
+    assert(ok,err)
+    assert(checked)
+end
+testClimbLink()
+
 local function runDispatcher(mode)
     local env = setmetatable({}, {__index=_G})
     local time,placed,teleported,announced,removed = 1000,false,false,false,0

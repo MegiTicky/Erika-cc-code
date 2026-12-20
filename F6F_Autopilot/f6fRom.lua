@@ -149,7 +149,7 @@ local function runMain()
                 local correction = slip and math.min(math.max((math.abs(slip)-2)*0.5,0),5) or 0
                 local demand = approachRudder or ((slip and slip < 0) and -correction or correction)
                 rudder = (rudder or 0)+math.min(math.max(demand-(rudder or 0),-2),2)
-                sentThrottle = math.floor(throttle+0.5)
+                sentThrottle = math.floor(math.min(15,math.max(0,throttle))+0.5)
                 control(sentThrottle,rudder)
                 lastSend = now
             end
