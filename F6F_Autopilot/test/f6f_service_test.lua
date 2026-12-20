@@ -1,0 +1,195 @@
+local service = dofile("f6fService.lua")
+local config = dofile("f6fServiceConfig.lua")
+assert(config.spawnY == 150 and config.schematic == "Aircraft_F6F_autobomber_v0.2.7_coordinate.vschem")
+
+local origin = {x=-3.25,y=18.62,z=2.5}
+local point = assert(service.raycast(origin,{x=0,y=-1,z=0},16,function(x,y,z)
+    assert(x == -4 and z == 2)
+    if y == 12 then return "hit" end
+end))
+assert(point.x == origin.x and point.z == origin.z and math.floor(point.y) == 12)
+assert(not service.raycast(origin,{x=0,y=-1,z=0},16,function(_,y)
+    if y == 14 then return "unloaded" end
+    if y == 12 then return "hit" end
+end))
+assert(not service.raycast(origin,{x=1,y=0,z=0},4,function() end))
+
+local assignment = {"1","f6f_2289","60000","-3.25","12.9999","2.5","45","prepare","existing"}
+local decoded = assert(service.assignment(assignment,2000))
+assert(decoded.existing and decoded.coordinate.y == 12.9999 and decoded.coordinate.x == -3.25)
+assert(not service.assignment(assignment,60001))
+assignment[1] = "2"
+assert(not service.assignment(assignment,2000))
+
+local function runTail(shipId, events)
+    local power, steering, now = nil,nil,1000
+    local offer, ack
+    local env = setmetatable({}, {__index=_G})
+    local side, channel = "right",service.channel
+    env.ship = {getId=function() return shipId end}
+    env.fs = {getDir=function() return "" end, combine=function(_,file) return file end}
+    env.shell = {getRunningProgram=function() return "f6fRom.lua" end}
+    env.loadfile = function(name) return setfenv(assert(loadfile(name)),env) end
+    env.redstone = {setAnalogOutput=function(_,value) power = value end}
+    env.peripheral = {
+        wrap=function() return {open=function(ch) assert(ch == channel) end,close=function() end,
+            transmit=function(ch,reply,msg)
+                assert(ch == channel and reply == channel and msg.ship == tostring(shipId))
+                if msg.kind == "offer" then offer = msg.tail end
+                if msg.kind == "ack" then ack = msg.sequence end
+            end} end,
+        call=function(_,_,value) steering = value end,
+    }
+    local function packet(kind,source,seq,throttle,rudder)
+        return "modem_message",side,channel,channel,{kind=kind,ship=tostring(source),release="f6f-v0.1.0",
+            main="test_session",tail=offer,sequence=seq,time=now,throttle=throttle,rudder=rudder}
+    end
+    local inspect = function(throttle,rudder) assert(power == throttle and steering == rudder) end
+    local timeline = events(packet,inspect,function() return offer,ack end,function() now = now+1010 end)
+    local index = 0
+    env.os = {getComputerID=function() return 27 end, epoch=function() return now end,
+        startTimer=function() return 1 end,pullEventRaw=function() index=index+1; return timeline[index]() end}
+    env.print = function() end
+    setfenv(assert(loadfile("f6fRom.lua")),env)("tail","f6f-v0.1.0")
+    inspect(0,0)
+end
+
+runTail(101,function(packet,inspect,link,advance)
+    return {
+        function() inspect(0,0); return packet("hello",102) end,
+        function() assert(not link()); return packet("hello",101) end,
+        function() assert(link()); return packet("control",101,1,0,0) end,
+        function() local _,ack=link(); assert(ack==1); return packet("control",101,2,8,4) end,
+        function() inspect(8,4); return packet("control",102,3,10,9) end,
+        function() inspect(8,4); return packet("control",101,2,12,6) end,
+        function() inspect(8,4); advance(); return "timer",1 end,
+        function() inspect(0,0); return "terminate" end,
+    }
+end)
+runTail(102,function(packet,inspect,link)
+    return {
+        function() return packet("hello",101) end,
+        function() assert(not link()); inspect(0,0); return packet("hello",102) end,
+        function() assert(link()); return "terminate" end,
+    }
+end)
+
+print("F6F coordinate raycast, assignment and isolated tail watchdog tests passed")
+
+local function runDispatcher(mode)
+    local env = setmetatable({}, {__index=_G})
+    local time,placed,teleported,announced,removed = 1000,false,false,false,0
+    local storage,files,tickets = {},{},{}
+    local scores = {f6f_spy=1}
+    local selected = mode == "existing" and "101" or "102"
+    local shipPos = mode == "existing" and {x=0,y=150,z=-800} or nil
+    local radio = {
+        scanForPlayers=function() return {{nickname="Tester"}} end,
+        scanForShips=function() return shipPos and {{id=selected,pos=shipPos}} or {} end,
+    }
+    env.print = function() end
+    -- ComputerCraft allows yielding through pcall. The desktop Lua 5.1 VM does not.
+    env.pcall = function(fn,...) return true,fn(...) end
+    env.os = {epoch=function() return time end}
+    env.sleep = function(seconds) coroutine.yield(seconds) end
+    env.fs = {
+        getDir=function() return "" end,combine=function(_,name) return name end,
+        exists=function(path) return files[path] ~= nil end,
+        move=function(from,to) files[to],files[from] = files[from],nil end,
+        delete=function(path) files[path]=nil end,
+        open=function(path,kind)
+            if kind=="w" then return {write=function(data) files[path]=data end,close=function() end} end
+            return {readAll=function() return files[path] end,close=function() end}
+        end,
+    }
+    env.shell = {getRunningProgram=function() return "f6fDispatch.lua" end}
+    env.peripheral = {find=function() return radio end}
+    env.loadfile = function(name)
+        if name == "f6fServiceConfig.lua" then return function()
+            local cfg=dofile(name)
+            cfg.area,cfg.validatedSchematic,cfg.pasteYawOffset =
+                {minX=-1500,maxX=1500,minZ=-1500,maxZ=1500},true,0
+            return cfg
+        end end
+        return setfenv(assert(loadfile(name)),env)
+    end
+    env.textutils = {serialize=function(value) return value end,unserialize=function(value) return value end,
+        serializeJSON=function(value) return value.text or value[1].text end}
+    env.commands = {
+        getBlockPosition=function() return 0,10,0 end,
+        getBlockInfos=function()
+            local blocks={}
+            for i=1,2560 do blocks[i]={name="minecraft:air"} end
+            return blocks
+        end,
+        exec=function(command)
+            command=command:gsub("^execute in minecraft:overworld run ","")
+            local score=command:match("^scoreboard players get Tester (%w[%w_]+)$")
+            if score then return true,{"Tester has "..(scores[score] or 0)} end
+            score=command:match("^scoreboard players set Tester (%w[%w_]+) 0$")
+            if score then scores[score]=0; return true end
+            if command:find("data get entity Tester Pos",1,true) then return true,{"Tester: [0d, 16d, 0d]"} end
+            if command:find("data get entity Tester Rotation",1,true) then return true,{"Tester: [0f, 90f]"} end
+            if command:match("^execute if block") then return not command:match("^execute if block %-?%d+ 8 ") end
+            if command:match("^tellraw Tester F6F coordinate") then scores.f6f_go=1; return true end
+            if command:match("^tellraw Tester Recovered") then announced=true; return true end
+            local action,position=command:match("^forceload (%w+) (.+)$")
+            if action=="query" then return tickets[position] == true end
+            if action=="add" then tickets[position]=true; return true end
+            if action=="remove" then tickets[position]=nil; removed=removed+1; return true end
+            if command:match("^vmod schem") then
+                assert(mode ~= "existing","Existing mode called VMod")
+                local x,y,z=command:match("^vmod schem place (%-?%d+) (%d+) (%-?%d+)")
+                if x then
+                    assert(tonumber(y)==150)
+                    assert(not placed,"Duplicate placement")
+                    placed,shipPos=true,{x=tonumber(x),y=tonumber(y),z=tonumber(z)}
+                end
+                return false -- VMod return value is not a placement acknowledgement.
+            end
+            if command:match("^vs teleport") then teleported=true; return true end
+            local field,value=command:match("^data modify storage f6f:coordinate_service ([%w_.]+) set value '(.+)'$")
+            if field then
+                storage[field]=value
+                local request=value:match("^1|([^|]+)")
+                if field:match("assignment$") then
+                    local status="ships.s"..selected..".status"
+                    if value:find("|prepare|",1,true) then storage[status]=request.."|ready|"..time end
+                    if value:find("|launch|",1,true) then
+                        assert(teleported)
+                        storage[status]=request.."|recovered|1|152|3"
+                    end
+                end
+                return true
+            end
+            field=command:match("^data get storage f6f:coordinate_service ([%w_.]+)$")
+            if field then return storage[field] ~= nil,{"value: '"..(storage[field] or "").."'"} end
+            field=command:match("^data remove storage f6f:coordinate_service ([%w_.]+)$")
+            if field then storage[field]=nil; return true end
+            return true
+        end,
+    }
+    env.parallel = {waitForAny=function(...)
+        local threads={}
+        for _,fn in ipairs({...}) do threads[#threads+1]={coroutine.create(fn),time} end
+        for _=1,400 do
+            for _,thread in ipairs(threads) do
+                if time>=thread[2] then
+                    local ok,delay=coroutine.resume(thread[1])
+                    assert(ok,tostring(delay))
+                    thread[2]=time+delay*1000
+                end
+            end
+            if announced then return end
+            time=time+100
+        end
+    end}
+    setfenv(assert(loadfile("f6fDispatch.lua")),env)(mode,selected)
+    assert(announced and teleported and ((mode=="existing") ~= placed) and not next(tickets) and removed>0,
+        ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
+            tostring(mode),tostring(placed),tostring(teleported),tostring(announced),removed))
+end
+
+runDispatcher()
+runDispatcher("existing")
+print("F6F mocked dispatcher spawned and existing aircraft workflows passed")

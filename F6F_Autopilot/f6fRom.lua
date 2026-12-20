@@ -1,0 +1,192 @@
+local role, release = ...
+assert(role == "main" or role == "tail", "Usage: f6fRom <main|tail> <release>")
+assert(type(release) == "string" and release:match("^[%w_.%-]+$"), "Missing bundle version")
+local root = fs.getDir(shell.getRunningProgram())
+local service = assert(loadfile(fs.combine(root,"f6fService.lua")))()
+local id = assert(ship and service.id(ship.getId()), "CC:VS ship ID unavailable")
+local modem = assert(peripheral.wrap("right"), "Right modem unavailable")
+local session = service.token()
+local channel = service.channel
+local function send(kind, fields)
+    fields.kind, fields.ship, fields.release = kind, id, release
+    modem.transmit(channel, channel, fields)
+end
+
+local function message(side, destination, reply, m)
+    if side == "right" and destination == channel and reply == channel and type(m) == "table"
+        and m.ship == id and m.release == release then return m end
+end
+
+local function runTail()
+    local throttleSide, flapSide = "front", "back"
+    local owner, lastSequence, lastControl
+    local function flap(angle)
+        local ok, result = pcall(peripheral.call,flapSide,"setAngle",angle)
+        return ok and result ~= false
+    end
+    local function neutral()
+        redstone.setAnalogOutput(throttleSide,0)
+        lastControl = nil
+        return flap(0)
+    end
+    local ok, problem = pcall(function()
+        neutral()
+        modem.open(channel)
+        local timer = os.startTimer(0.1)
+        while true do
+            local event,a,b,c,d = os.pullEventRaw()
+            local now = service.now()
+            if event == "terminate" then return end
+            if lastControl and now-lastControl >= 1000 then
+                neutral()
+                owner = nil
+            end
+            if event == "peripheral_detach" and (a == flapSide or a == "right") then
+                neutral()
+                owner = nil
+                if a == "right" then error("Tail modem detached") end
+            elseif event == "timer" and a == timer then
+                timer = os.startTimer(0.1)
+            elseif event == "modem_message" then
+                local m = message(a,b,c,d)
+                if m and type(m.main) == "string" and #m.main <= 64 then
+                    if m.kind == "hello" and (m.main == owner or (not owner and flap(0))) then
+                        send("offer",{main=m.main,tail=session})
+                    elseif m.kind == "control" and m.tail == session and (not owner or owner == m.main)
+                        and service.number(m.throttle,0,15) and m.throttle%1 == 0
+                        and service.number(m.rudder,-30,30) and service.number(m.time,now-999,now)
+                        and service.number(m.sequence,1,1000000)
+                        and (m.main ~= owner or m.sequence > (lastSequence or 0))
+                        and (owner or (m.throttle == 0 and m.rudder == 0)) then
+                        if not flap(m.rudder) then
+                            neutral()
+                            owner = nil
+                        else
+                            owner, lastSequence, lastControl = m.main,m.sequence,now
+                            redstone.setAnalogOutput(throttleSide,m.throttle)
+                            send("ack",{main=owner,tail=session,sequence=lastSequence})
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    neutral()
+    pcall(modem.close,channel)
+    if not ok then error(problem,0) end
+end
+
+local function runMain()
+    assert(commands,"F6F main must be a ROM Command Computer")
+    local config = assert(loadfile(fs.combine(root,"autoPilotF6F.config.lua")))()
+    local function neutral()
+        for _,side in pairs(config.outputs) do redstone.setAnalogOutput(side,0) end
+    end
+    local turret, multiple, lastAck, sequence, ackSequence = nil,false,nil,0,0
+    local function control(throttle,rudder)
+        sequence = sequence+1
+        send("control",{main=session,tail=turret,sequence=sequence,time=service.now(),
+            throttle=throttle,rudder=rudder})
+    end
+    local function radio()
+        while true do
+            local _,a,b,c,d = os.pullEvent("modem_message")
+            local m = message(a,b,c,d)
+            if m and m.main == session and type(m.tail) == "string" then
+                if m.kind == "offer" then
+                    if turret and turret ~= m.tail then multiple = true else turret = m.tail end
+                elseif m.kind == "ack" and m.tail == turret and service.number(m.sequence,ackSequence+1,sequence) then
+                    lastAck,ackSequence = service.now(),m.sequence
+                end
+            end
+        end
+    end
+    local function healthy()
+        return not multiple and lastAck and service.now()-lastAck < 1000
+    end
+    local function pair()
+        turret,multiple,lastAck = nil,false,nil
+        for _ = 1,4 do
+            send("hello",{main=session})
+            sleep(0.15)
+        end
+        if not turret or multiple then return end
+        control(0,0)
+        sleep(0.2)
+        return healthy()
+    end
+    local lastSend, rudder, sentThrottle, flying
+    local owned = "ships.s" .. id
+    local link = {
+        update=function(now,throttle,slip,approachRudder)
+            assert(healthy(),"Tail pairing or acknowledgement lost")
+            if not lastSend or now-lastSend >= 100 then
+                local correction = slip and math.min(math.max((math.abs(slip)-2)*0.5,0),5) or 0
+                local demand = approachRudder or ((slip and slip < 0) and -correction or correction)
+                rudder = (rudder or 0)+math.min(math.max(demand-(rudder or 0),-2),2)
+                sentThrottle = math.floor(throttle+0.5)
+                control(sentThrottle,rudder)
+                lastSend = now
+            end
+            return rudder,sentThrottle,lastSend
+        end,
+        close=function() if turret then pcall(control,0,0) end end,
+    }
+    local function serviceLoop()
+        while true do
+            if pair() then
+                local request = service.assignment(service.get(owned..".assignment"),service.now())
+                local previous = service.get(owned..".status")
+                if request and request.phase == "prepare" and (request.existing or ship.getName() == request.id)
+                    and (not previous or previous[1] ~= request.id or previous[2] == "preparing" or previous[2] == "ready") then
+                    service.set(owned..".status",request.id,"preparing")
+                    local outcome
+                    local ok,result = pcall(function()
+                        assert(loadfile(fs.combine(root,"autoPilotF6F.lua")))({
+                            coordinate=request.coordinate, heading=request.heading, link=link,
+                            awaitLaunch=function()
+                                repeat
+                                    assert(healthy(),"Tail pairing lost before launch")
+                                    service.set(owned..".status",request.id,"ready",service.now())
+                                    local current = service.assignment(service.get(owned..".assignment"),service.now())
+                                    assert(current and current.id == request.id,"Assignment cancelled or expired")
+                                    if current.phase == "launch" then return end
+                                    sleep(0.1)
+                                until false
+                            end,
+                            onAirborne=function()
+                                flying = true
+                                service.set(owned..".status",request.id,"airborne")
+                            end,
+                            onComplete=function(value) outcome = value end,
+                        })
+                    end)
+                    link.close()
+                    flying,lastSend,rudder,sentThrottle = false,nil,nil,nil
+                    neutral()
+                    local pos = ship.getWorldspacePosition()
+                    local status = ok and outcome == "Recovery complete. Manual control." and "recovered" or "failed"
+                    local function rounded(n) return ("%.2f"):format(n) end
+                    service.set(owned..".status",request.id,status,rounded(pos.x),rounded(pos.y),rounded(pos.z))
+                    print(tostring(outcome or result))
+                end
+            end
+            sleep(0.25)
+        end
+    end
+    local function keepReady()
+        while true do
+            sleep(0.2)
+            if turret and not multiple and not flying and lastAck then control(0,0) end
+        end
+    end
+    neutral()
+    modem.open(channel)
+    local ok,problem = pcall(parallel.waitForAny,serviceLoop,radio,keepReady)
+    link.close()
+    neutral()
+    pcall(modem.close,channel)
+    if not ok then error(problem,0) end
+end
+
+if role == "tail" then runTail() else runMain() end

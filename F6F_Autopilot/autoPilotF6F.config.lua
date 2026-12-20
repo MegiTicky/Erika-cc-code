@@ -47,6 +47,10 @@ return {
     releaseTolerance = 20, fineRadius = 21,
     smallBombLevelDrop = true,        -- Hold approach altitude during the Small Bomb pass
     pulseTicks = 2,
+    -- Optional measured deck rectangles, keyed by decimal radar ship ID strings.
+    -- minX, maxX, minZ, maxZ, and deckY are unscaled shipyard block offsets from
+    -- ship.getShipyardPosition() on the configured target ship.
+    radarShipDecks = {},
 
     -- Overworld inclusive build range. The survey reads only the planned corridors.
     minY = -64, maxY = 319, maxSurveyCells = 8000,

@@ -54,6 +54,13 @@ local function readRun(path)
                 if x then
                     run.target = {x=tonumber(x),y=tonumber(y),z=tonumber(z),tolerance=tonumber(tolerance)}
                 end
+                local id,minX,maxX,minZ,maxZ,deckY = decision:match(
+                    "^Radar deck ship (%d+), minX ([^,]+), maxX ([^,]+), minZ ([^,]+), maxZ ([^,]+), deckY (%S+)$")
+                if id then
+                    run.radarId = id
+                    run.deckProfile = {minX=tonumber(minX),maxX=tonumber(maxX),minZ=tonumber(minZ),
+                        maxZ=tonumber(maxZ),deckY=tonumber(deckY)}
+                end
             elseif phase == "RADAR" then
                 local status,x,y,z = decision:match("Ship %d+ (%a+) X ([-%d.]+) Y ([-%d.]+) Z ([-%d.]+)")
                 if status then
@@ -70,6 +77,15 @@ local function readRun(path)
                 if tonumber(row.radar_epoch_ms) then
                     row.radar = {sampledAt=row.radar_epoch_ms,available=row.radar_available == 1,
                         position={x=row.radar_x,y=row.radar_y,z=row.radar_z}}
+                    if tonumber(row.radar_qw) then
+                        row.radar.rotation = {x=row.radar_qx,y=row.radar_qy,z=row.radar_qz,w=row.radar_qw}
+                    end
+                    if tonumber(row.radar_scale_x) then
+                        row.radar.scale = {x=row.radar_scale_x,y=row.radar_scale_y,z=row.radar_scale_z}
+                    end
+                    if tonumber(row.radar_size_x) then
+                        row.radar.size = {x=row.radar_size_x,y=row.radar_size_y,z=row.radar_size_z}
+                    end
                 else
                     row.radar = radar
                 end
@@ -190,8 +206,10 @@ local function simulate(run, controller, fit)
     assert(c.forward == "+x" and c.flatTerrainMode and c.flightOnly and c.remoteComputer,
         "Simulator expects the flat JPCreate2.5 F6F radar configuration")
     c.dryRun = run.dryRun
+    c.releaseEnabled = not run.dryRun
     c.simulateShipTravel = run.simulateShipTravel
     c.trial = controller == defaultController and run.trial or false
+    c.radarShipDecks = {}
     local rows = run.rows
     local simulated, events, ticks, pulseCount = {},{},{},0
     local outOfEnvelope, airborneSamples = 0,0
@@ -199,13 +217,26 @@ local function simulate(run, controller, fit)
     local now = current.now-math.floor(current.control_gap_s*1000+0.5)
     local index = 0
     local output, remote, modem = {},{throttle=0,rudder=0},false
-    local radar
-    if current.radar then
-        radar = {position=current.radar.position,available=current.radar.available,sampledAt=current.radar.sampledAt}
+    local radar, radarSample = nil,current.radar
+    local function updateRadar(sample)
+        radarSample = sample
+        radar.available,radar.sampledAt,radar.position = sample.available,sample.sampledAt,sample.position
+        radar.rotation,radar.scale,radar.size = sample.rotation,sample.scale,sample.size
+    end
+    if radarSample then
+        radar = {id=run.radarId or "42"}
+        updateRadar(radarSample)
+        if run.deckProfile then
+            c.radarShipDecks = {[radar.id]=run.deckProfile}
+            c.shipFootprint = dofile("f6fShipFootprint.lua")
+        end
     else
         local target = run.target
         c.targetX, c.targetY, c.targetZ = target.x-0.5,target.y-1,target.z-0.5
         c.releaseTolerance = target.tolerance
+        if run.coordinate then
+            c.coordinate, c.approachHeading, c.flatTerrainMode = target, rows[1].track, false
+        end
     end
     if fit then
         current = {}
@@ -253,14 +284,18 @@ local function simulate(run, controller, fit)
         epoch=function() return now end,
         startTimer=function() return 1 end,
         pullEventRaw=function()
+            local previous = simulated[#simulated]
+            if run.event then
+                local kind,argument = run.event(previous)
+                if kind then return kind,argument end
+            end
             index = index+1
             local row = rows[index]
             if not row then
                 -- END has no telemetry. Keep replay bounded to measured states.
                 -- In calibration animations only, allow an ongoing pullout to
                 -- finish using nominal 20 Hz updates after the CSV ends.
-                local previous = simulated[#simulated]
-                if fit and fit.calibration and previous and previous.phase == "RECOVER"
+                if fit and fit.calibration and previous and (previous.data.commandPhase or previous.phase) == "RECOVER"
                     and index <= #rows+c.recoveryTimeout*20 then
                     now = now+50
                     current = advance(fit,current,getControls(),0.05)
@@ -270,14 +305,16 @@ local function simulate(run, controller, fit)
                 return "terminate"
             end
             now = row.now
-            if not fit then
+            if run.script then
+                current = run.script(row,previous)
+            elseif not fit then
                 current = row
             elseif index > 1 then
                 current = advance(fit,current,getControls(),row.physicsDt)
                 current.time = row.time
             end
             if radar then
-                radar.position,radar.available,radar.sampledAt = row.radar.position,row.radar.available,row.radar.sampledAt
+                updateRadar(row.radar)
             end
             return "timer",1
         end,
@@ -287,7 +324,7 @@ local function simulate(run, controller, fit)
     local route = api.route(c,current,current.track)
     local link = api.remote(c.remoteComputer)
     local function log(tick,phase,decision,data)
-        local entry = {tick=tick,phase=phase,decision=decision or "",time=current.time,s=current,data=data}
+        local entry = {tick=tick,phase=phase,decision=decision or "",time=current.time,s=current,data=data,radar=radarSample}
         if data then
             simulated[#simulated+1] = entry
             ticks[tick] = entry
@@ -304,10 +341,15 @@ local function simulate(run, controller, fit)
             events[#events+1] = entry
         end
     end
-    local result = api.flight(c,route,{},nil,c.targetY+c.approachHeight,{stats={}},
+    local terrain = {}
+    if run.coordinate then
+        setmetatable(terrain,{__index=function() return {top=c.targetY} end})
+    end
+    local result = api.flight(c,route,terrain,nil,c.targetY+c.approachHeight,{stats={}},
         run.groundStart,link,true,log,radar)
     link.close()
     return {rows=simulated,events=events,ticks=ticks,virtualPulses=pulseCount,result=result,
+        bankTolerance=c.bankTolerance,
         outOfEnvelope=outOfEnvelope,airborneSamples=airborneSamples,
         exhausted=index > #rows and result == "Manual control requested"}
 end
@@ -320,7 +362,7 @@ local function traceRelease(run,report,predict)
     for _,row in ipairs(report.rows) do
         if release(row.decision) then
             local s = row.s
-            local radar = run.rows[row.tick].radar
+            local radar = row.radar
             local target = radar and radar.position or run.target
             local h,p = rad(s.heading),rad(s.pitch)
             local state = {pos=s,vel={x=s.vx,y=s.vy,z=s.vz},
@@ -329,7 +371,11 @@ local function traceRelease(run,report,predict)
             local function record(tick,x,y,z)
                 path[#path+1] = {time=row.time+tick/20,x=x,y=y,z=z}
             end
-            local hit,ticks = predict(state,target.y,record)
+            local loggedHit = row.data.hit
+            local hit,ticks = predict(state,loggedHit and loggedHit.y or target.y,record)
+            if loggedHit and row.data.flightTime then
+                hit,ticks = loggedHit,row.data.flightTime*20
+            end
             if hit then
                 record(ticks,hit.x,hit.y,hit.z)
                 report.bomb,report.target = path,target
@@ -340,10 +386,14 @@ local function traceRelease(run,report,predict)
 end
 
 local function observed(run)
-    local report = {rows={},events=run.events,result=run.result}
+    local report = {rows={},ticks={},events=run.events,result=run.result}
     for _,r in ipairs(run.rows) do
-        report.rows[#report.rows+1] = {tick=r.tick,phase=r.phase,decision=r.decision,time=r.time,s=r,
-            data={s={pos=r},miss=r.miss,floor=r.pullout_y,error=r.track_error}}
+        local entry = {tick=r.tick,phase=r.phase,decision=r.decision,time=r.time,s=r,
+            data={s={pos=r},miss=r.miss,floor=r.pullout_y,error=r.track_error,attempt=tonumber(r.attempt),
+                clearance=tonumber(r.clearance),commandPhase=r.command_phase,steeringError=tonumber(r.steering_error),
+                bank=tonumber(r.bank_cmd),pitch=tonumber(r.pitch_cmd)}}
+        report.rows[#report.rows+1] = entry
+        report.ticks[r.tick] = entry
     end
     return report
 end
@@ -441,29 +491,87 @@ end
 
 local function summarize(report)
     local transitions, takeoffTime, dive, best, eligible, drop, recover = {},nil,nil,nil,nil,nil,nil
-    local lowest, minAltitude, groundStart
+    local lowest, minAltitude, groundStart, recoveryEnded
+    local attempts, hasAttemptData = {},false
+    local function getAttempt(row)
+        local number = row and row.data.attempt
+        if number then hasAttemptData = true end
+        number = number or 1
+        attempts[number] = attempts[number] or {}
+        return attempts[number]
+    end
     for _,event in ipairs(report.events) do
-        if event.decision == "phase entered" or event.phase == "RECOVER" and not event.decision:find("pulse ended",1,true) then
+        if event.decision == "phase entered" or event.phase == "EXTEND"
+            or event.phase == "RECOVER" and not event.decision:find("pulse ended",1,true) then
             transitions[#transitions+1] = event.phase
             if event.phase == "TAKEOFF" then groundStart = true end
             if event.phase == "RECOVER" and not recover then recover = event end
         end
+        if event.phase == "RETRY" or event.phase == "RECOVER" and not event.decision:find("pulse ended",1,true) then
+            local sample = report.ticks[event.tick]
+            if not sample and tonumber(event.tick) then sample = report.ticks[event.tick-1] end
+            local attempt = getAttempt(sample)
+            if event.phase == "RECOVER" then attempt.recovery = event
+            else attempt.retry = event end
+        end
     end
     for _,row in ipairs(report.rows) do
+        local attempt = getAttempt(row)
+        attempt.first,attempt.last = attempt.first or row,row
         if groundStart and row.phase == "CLIMB" and not takeoffTime then takeoffTime = row.time end
-        if row.phase == "DIVE" and not dive then dive = row end
-        if row.phase == "DIVE" and type(row.data.miss) == "number" then
-            if not best or row.data.miss < best.data.miss then best = row end
-            if row.decision == "waiting for closer prediction" or release(row.decision) then
-                if not eligible or row.data.miss < eligible.data.miss then eligible = row end
+        if row.phase == "DIVE" then
+            dive,attempt.dive = dive or row,attempt.dive or row
+            if (row.data.commandPhase or row.phase) == "DIVE" then
+                attempt.peakBank = math.max(attempt.peakBank or 0,math.abs(row.data.bank))
             end
         end
-        if release(row.decision) then drop = row end
-        if recover and row.tick == recover.tick then minAltitude = row.s.y end
-        if minAltitude then lowest = math.min(lowest or row.s.y,row.s.y) end
+        local commandPhase = row.data.commandPhase or row.phase
+        if (commandPhase == "DIVE" or commandPhase == "RECOVER" or commandPhase == "EXTEND") and row.data.clearance then
+            attempt.clearance = math.min(attempt.clearance or math.huge,row.data.clearance)
+        end
+        if row.phase == "DIVE" and type(row.data.miss) == "number" then
+            if not best or row.data.miss < best.data.miss then best = row end
+            if report.bankTolerance and math.abs(row.s.bank) <= report.bankTolerance then
+                attempt.bankQualifiedMiss = math.min(attempt.bankQualifiedMiss or math.huge,row.data.miss)
+            end
+            if row.decision == "waiting for closer prediction" or release(row.decision) then
+                if not eligible or row.data.miss < eligible.data.miss then eligible = row end
+                attempt.releaseWindowSamples = (attempt.releaseWindowSamples or 0)+1
+            end
+        end
+        if release(row.decision) then drop,attempt.drop = row,row end
+        if recover and row.tick == recover.tick then
+            minAltitude,lowest = row.s.y,row.s.y
+        elseif minAltitude and not recoveryEnded then
+            if commandPhase == "RECOVER" then lowest = math.min(lowest,row.s.y)
+            else recoveryEnded = true end
+        end
     end
     return {transitions=transitions,rotation=takeoffTime,dive=dive,best=best,eligible=eligible,drop=drop,
-        recovery=recover,loss=minAltitude and minAltitude-lowest}
+        recovery=recover,loss=minAltitude and minAltitude-lowest,attempts=attempts,hasAttemptData=hasAttemptData}
+end
+
+local function describeAttempts(summary)
+    for number,attempt in ipairs(summary.attempts) do
+        local dive = attempt.dive
+        local entry = dive and ("entry %.2fs, Y %.1f, speed %.1f, pitch %+.1f, bank %+.1f, course error %+.1f, "..
+            "pitch cmd %+.1f, peak bank cmd %.1f"):format(
+                dive.time,dive.s.y,dive.s.speed,dive.s.pitch,dive.s.bank,
+                dive.data.steeringError or dive.data.error,dive.data.pitch,attempt.peakBank or 0)
+            or "no dive"
+        local clearance = attempt.clearance and ("min clearance %.1f"):format(attempt.clearance) or "min clearance unavailable"
+        local outcome = attempt.recovery and attempt.recovery.decision or "no samples"
+        if not attempt.recovery and attempt.last then
+            outcome = attempt.last.decision ~= "" and attempt.last.decision or "last phase " .. attempt.last.phase
+        end
+        if attempt.drop then outcome = attempt.drop.decision end
+        if attempt.retry then outcome = outcome .. " / " .. attempt.retry.decision end
+        print(("    attempt %d | %s | %s | %s"):format(number,entry,clearance,outcome))
+        if attempt.bankQualifiedMiss then
+            print(("      best miss within bank limit %.2f | %d release-eligible samples")
+                :format(attempt.bankQualifiedMiss,attempt.releaseWindowSamples or 0))
+        end
+    end
 end
 
 local function describe(label, report)
@@ -493,6 +601,7 @@ local function describe(label, report)
         print(("    extrapolation: %d of %d airborne samples outside fitted speed, pitch or bank range")
             :format(report.outOfEnvelope,report.airborneSamples))
     end
+    if summary.hasAttemptData then describeAttempts(summary) end
     return summary
 end
 
@@ -507,6 +616,8 @@ local function replay(run, controller, detail)
             count = count+1
             local d = sample.data
             local phaseDiff = sample.phase ~= row.phase
+                or row.command_phase and row.command_phase ~= "" and d.commandPhase ~= row.command_phase
+                or tonumber(row.attempt) and d.attempt ~= row.attempt
             local decisionDiff = sample.decision ~= row.decision
             local controlDiff = d.left ~= row.roll_left_out or d.right ~= row.roll_right_out or
                 d.up ~= row.pitch_up_out or d.down ~= row.pitch_down_out or d.throttle ~= row.throttle_cmd or
@@ -637,7 +748,7 @@ local function blockedValidation(run)
     end
 end
 
-local function validate(holdouts,training,candidate)
+local function validate(holdouts,training,candidate,baseline)
     local fit = aircraft.fit(training)
     print(("Fit %d logs, %d runway and %d airborne sample pairs.")
         :format(#training,fit.groundSamples,fit.airSamples))
@@ -651,7 +762,7 @@ local function validate(holdouts,training,candidate)
     local supported = true
     local budgets = {{5,6,4,5,5},{10,12,8,8,15}}
     for _,run in ipairs(holdouts) do
-        replay(run,defaultController,false)
+        replay(run,baseline,false)
         for h,horizon in ipairs({1,3}) do
             for _,diveOnly in ipairs({false,true}) do
                 local errors,count = windows(fit,run,horizon,diveOnly)
@@ -668,7 +779,7 @@ local function validate(holdouts,training,candidate)
                 end
             end
         end
-        local closedLoop = simulate(run,defaultController,fit)
+        local closedLoop = simulate(run,baseline,fit)
         local closedSummary = describe("closed loop",closedLoop)
         supported = fullRunChecks(run,closedLoop,closedSummary) and supported
         if candidate then describe("candidate",simulate(run,candidate,fit)) end
@@ -690,7 +801,7 @@ local function validate(holdouts,training,candidate)
         if run then
             print(("Additional %s case (in fit): %s"):format(scenario.name,run.name))
             describe("recorded",observed(run))
-            describe("closed loop",simulate(run,defaultController,fit))
+            describe("closed loop",simulate(run,baseline,fit))
             if candidate then describe("candidate",simulate(run,candidate,fit)) end
         end
     end
@@ -705,7 +816,96 @@ local function candidate(name,strength)
     return {name=name,source=require("f6fControlCandidates").build(source,name,strength)}
 end
 
+-- Seed both controllers with a measured rollout. After the first tick only
+-- the control clock and radar sampling cadence come from the recording.
+local function compareApproach(source,baseline,attempt)
+    local handoff,entry
+    for _,row in ipairs(source.rows) do
+        if (tonumber(row.attempt) or 1) == attempt then
+            if row.phase == "CRUISE" then handoff = handoff or row end
+            if row.phase == "DIVE" then entry = row; break end
+        end
+    end
+    assert(handoff and entry and handoff.radar,"Expected a radar CRUISE and DIVE on the requested attempt")
+    local first = handoff.tick
+    -- Include the banked turn before the recorded wings-level command.
+    while first > 1 and source.rows[first-1].time >= handoff.time-2
+        and source.rows[first-1].phase == "TURN" do
+        first = first-1
+    end
+    local start = source.rows[first]
+    assert(start.phase == "TURN" and start.airborne,"Expected an airborne turn before the handoff")
+    local target = start.radar.position
+    local bearing = deg(math.atan2(start.x-target.x,target.z-start.z))
+    local fit = aircraft.fit({source})
+    local function describeState(time,bank,distance,error)
+        return ("%.2fs bank %+.1f error %+.2f offset %.2f blocks"):format(
+            time,bank,error,distance*math.abs(math.sin(rad(error))))
+    end
+    local function measured(row)
+        return describeState(row.time,row.bank,row.distance,row.track_error)
+    end
+    print(("Same-flight fit, stationary radar, attempt %d, airborne restart at %.2fs"):format(attempt,start.time))
+    print("recorded | CRUISE "..measured(handoff).." | DIVE "..measured(entry))
+    local run = {name=source.name,offset=source.offset,rows={},dryRun=true,simulateShipTravel=true}
+    for i=first,#source.rows do
+        local row = source.rows[i]
+        if row.time > entry.time+3 then break end
+        local fix = assert(row.radar,"Missing radar sample during approach")
+        run.rows[#run.rows+1] = {time=row.time,now=row.now,physicsDt=row.physicsDt,
+            radar={sampledAt=fix.sampledAt,available=fix.available,position=target}}
+    end
+    function run.event(previous)
+        if previous and (previous.phase == "DIVE" or previous.phase == "RECOVER"
+            or previous.data.commandPhase == "EXTEND") then
+            return "terminate"
+        end
+    end
+    local function compare(label,controller)
+        local report = simulate(run,controller,fit)
+        local turn,cruise,dive
+        for _,row in ipairs(report.rows) do
+            if row.phase == "TURN" then turn = true end
+            if row.phase == "CRUISE" then cruise = cruise or row end
+            if row.phase == "DIVE" then dive = row end
+        end
+        assert(turn,"Airborne restart did not exercise TURN")
+        local function state(row)
+            if not row then return "absent" end
+            return describeState(row.time,row.s.bank,row.data.distance,row.data.error)
+        end
+        local outcome = state(dive)
+        if not dive then
+            local recovery = summarize(report).recovery
+            outcome = (recovery and recovery.decision or "horizon exhausted").." at "..state(report.rows[#report.rows])
+        end
+        print(label.." | CRUISE "..state(cruise).." | DIVE "..outcome)
+    end
+    for _,sign in ipairs({1,-1}) do
+        for _,delta in ipairs({0,-3,3}) do
+            local initial = run.rows[1]
+            for key,value in pairs(start) do
+                if key ~= "radar" then initial[key] = value end
+            end
+            -- Mirror the roll and sideslip about the initial line of sight.
+            initial.bank,initial.roll_rate = sign*start.bank,sign*start.roll_rate
+            initial.track = angle(bearing+sign*angle(start.track-bearing)+delta)
+            initial.heading = angle(bearing+sign*angle(start.heading-bearing)+delta)
+            initial.vx = -initial.speed*math.sin(rad(initial.track))
+            initial.vz = initial.speed*math.cos(rad(initial.track))
+            local label = ("%s course %+.0f"):format(sign == 1 and "original" or "mirrored",delta)
+            compare(label.." baseline",baseline)
+            compare(label.." current",defaultController)
+        end
+    end
+end
+
 local command = arg[1]
+if command == "approach" then
+    compareApproach(readRun(assert(arg[2],"Supply a radar CSV")),assert(arg[3],"Supply a baseline controller"),
+        assert(tonumber(arg[4] or "1"),"Supply a numeric attempt"))
+    return
+end
 if command == "moving" or command == "straight" then
     local source = readRun(assert(arg[2],"Supply an 8-degree radar CSV"))
     local fit = aircraft.fit({source})
@@ -716,7 +916,7 @@ if command == "moving" or command == "straight" then
         if row.phase == "DIVE" then first = i; break end
     end
     assert(first and source.rows[first].radar,"Expected a recorded radar dive")
-    local leadIn = tonumber(arg[7] or "0")
+    local leadIn = tonumber(arg[7] or "6")
     assert(leadIn and leadIn >= 0,"Expected nonnegative approach duration")
     local earliest = source.rows[first].time-leadIn
     while first > source.liftoff and source.rows[first-1].time >= earliest do
@@ -755,7 +955,7 @@ if command == "moving" or command == "straight" then
             return {x=origin.x+across*math.cos(heading)-along*math.sin(heading),
                 y=origin.y,z=origin.z+across*math.sin(heading)+along*math.cos(heading)}
         end
-        local run = {name=source.name,offset=source.offset,rows={},dryRun=true}
+        local run = {name=source.name,offset=source.offset,rows={},dryRun=true,simulateShipTravel=command == "moving"}
         for i=first,#source.rows do
             local row = {}
             for key,value in pairs(source.rows[i]) do row[key] = value end
@@ -823,7 +1023,7 @@ if command == "calibrate" or command == "trials" then
     fit.calibration = true
     print("Exploratory same-flight calibration: " .. run.name)
     if command == "trials" then
-        require("f6fTrials").run(run,fit,candidate,simulate,summarize,arg[3],tonumber(arg[4]),arg[5]=="extra")
+        require("f6fTrials").run(run,fit,candidate,simulate,summarize,describeAttempts,arg[3],tonumber(arg[4]),arg[5]=="extra")
     else
         local controller = candidate(arg[4] or (run.trial and "radar_pd" or "baseline"),tonumber(arg[5]))
         for _,horizon in ipairs({1,3}) do
@@ -840,7 +1040,22 @@ if command == "calibrate" or command == "trials" then
     return
 end
 if command == "replay" and arg[2] then
-    replay(readRun(arg[2]),defaultController,arg[3] == "--details")
+    local controller, detail, i = defaultController,false,3
+    while i <= #arg do
+        if arg[i] == "--controller" then
+            controller = assert(arg[i+1],"Missing replay controller path")
+            i = i+1
+        else
+            assert(arg[i] == "--details","Unexpected replay option " .. arg[i])
+            detail = true
+        end
+        i = i+1
+    end
+    replay(readRun(arg[2]),controller,detail)
+elseif command == "retry" then
+    require("f6fTrials").retry(arg[2] or defaultController,simulate,describe)
+elseif command == "coordinate" then
+    require("f6fTrials").coordinate(defaultController,simulate,describe)
 elseif command == "blocked" and arg[2] then
     blockedValidation(readRun(arg[2]))
 elseif command == "html" and arg[2] and arg[3] then
@@ -857,11 +1072,14 @@ elseif command == "validate" and arg[2] and arg[3] and arg[4] then
     local holdouts = {readRun(arg[2]),readRun(arg[3])}
     local used = {[holdouts[1].name]=true,[holdouts[2].name]=true}
     assert(holdouts[1].name ~= holdouts[2].name,"Holdout logs must be distinct")
-    local training,candidate = {},nil
+    local training,candidate,baseline = {},nil,defaultController
     local i = 4
     while i <= #arg do
         if arg[i] == "--candidate" then
             candidate = assert(arg[i+1],"Missing candidate controller path")
+            i = i+2
+        elseif arg[i] == "--baseline" then
+            baseline = assert(arg[i+1],"Missing baseline controller path")
             i = i+2
         else
             local run = readRun(arg[i])
@@ -872,15 +1090,18 @@ elseif command == "validate" and arg[2] and arg[3] and arg[4] then
         end
     end
     assert(#training > 0,"Supply calibration logs after the two holdout logs")
-    validate(holdouts,training,candidate)
+    validate(holdouts,training,candidate,baseline)
 else
-    io.stderr:write("Usage:\n  lua f6fSim.lua replay <steep-dive.csv> [--details]\n",
+    io.stderr:write("Usage:\n  lua f6fSim.lua replay <steep-dive.csv> [--details] [--controller <controller.lua>]\n",
+        "  lua f6fSim.lua retry [controller.lua]\n",
+        "  lua f6fSim.lua coordinate\n",
+        "  lua f6fSim.lua approach <radar.csv> <baseline-controller.lua> [attempt]\n",
         "  lua f6fSim.lua moving <radar.csv> [scenario] [output.html|-] [speed] [scan-ms] [approach-seconds]\n",
         "  lua f6fSim.lua straight <radar.csv> [cross|reverse|away|toward|stationary] [output.html|-] [speed] [scan-ms] [approach-seconds]\n",
         "  lua f6fSim.lua blocked <flight.csv>\n",
         "  lua f6fSim.lua calibrate <flight.csv> [output.html|-] [variant] [strength]\n",
         "  lua f6fSim.lua trials <flight.csv> [variant] [strength]\n",
         "  lua f6fSim.lua html <steep-dive.csv> <output.html> [fit.csv ...]\n",
-        "  lua f6fSim.lua validate <completed.csv> <missed.csv> <fit.csv>... [--candidate <controller.lua>]\n")
+        "  lua f6fSim.lua validate <completed.csv> <missed.csv> <fit.csv>... [--baseline <controller.lua>] [--candidate <controller.lua>]\n")
     os.exit(2)
 end

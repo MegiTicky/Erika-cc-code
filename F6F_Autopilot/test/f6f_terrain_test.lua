@@ -46,6 +46,17 @@ for _, side in ipairs({-1,1}) do
     assert(api.coordinatedBank(turn,10*side,true,0.05,level,65)==32*side)
     assert(api.coordinatedBank(turn,3*side,true,0.05,level,65)==0)
     assert(api.coordinatedBank(turn,0.5*side,true,0.05,level,65)==0)
+    -- Ship 17 rollout at 68.05 s, mirrored for the opposite turn.
+    local banked = {roll=33.3*side,rollRate=-10.8*side}
+    local function rollout(errorRate,stationary)
+        local state = {usingTrack=true,previousError=(5.38-errorRate*0.05)*side,
+            errorRate=errorRate*side}
+        return api.coordinatedBank(state,5.38*side,true,0.05,banked,65,stationary)
+    end
+    assert(rollout(-10,true)==0,"Stationary approach held bank too long")
+    assert(rollout(-10,false)*side>0,"Moving approach rolled out prematurely")
+    assert(rollout(-2,true)*side>0,"Slow closure still needs bank")
+    assert(rollout(10,true)*side>0,"Diverging track needs a correction")
     local drifting = {}
     local stuckBank = {roll=-12*side,rollRate=0}
     assert(api.coordinatedBank(drifting,0.5*side,true,0.08,stuckBank,65)==0)
@@ -190,6 +201,7 @@ env.redstone.setOutput=function(side,value)
 end
 local pitch=math.rad(24)
 local levelMatrix=env.ship.getTransformationMatrix
+c2.releaseEnabled=true -- The direct runFlight fixture exercises the physical latch.
 c2.smallBombLevelDrop=false
 env.ship.getTransformationMatrix=function()
     if frame~=5 then return levelMatrix() end
@@ -414,6 +426,7 @@ directRoute.target.z=100
 api.flight(c2,directRoute,{},nil,157,scanState,false)
 assert(table.concat(phaseEvents,"\n"):find("approach not stable at entry"),"Missed approach did not recover")
 -- Run the mission entry point with all block-reading functions forbidden.
+c2.releaseEnabled=false
 local mission=assert(loadfile("autoPilotF6F.lua"))
 local missionEnv=setmetatable({}, {__index=env})
 missionEnv.fs={combine=function() return "autoPilotF6F.config.lua" end,getDir=function() return "" end}
@@ -588,7 +601,7 @@ local function radarFlightSample(tick, phase)
 end
 assert(tonumber(radarFlightSample(1,"CLIMB")[28])==45)
 assert(tonumber(radarFlightSample(3,"CRUISE")[27])==0 and tonumber(radarFlightSample(4,"CRUISE")[27])<0)
-assert(tonumber(radarFlightSample(4,"CRUISE")[24])==0,"Sideways offset should reset stable ticks")
+assert(tonumber(radarFlightSample(4,"CRUISE")[24])==2,"A course within track tolerance should stay aligned")
 local beforeHeightChange,afterHeightChange=radarFlightSample(7,"DIVE"),radarFlightSample(8,"DIVE")
 assert(tonumber(beforeHeightChange[20])==18 and tonumber(afterHeightChange[20])==22)
 assert(tonumber(beforeHeightChange[23])~=tonumber(afterHeightChange[23]))
@@ -597,11 +610,16 @@ assert(math.abs(tonumber(afterHeightChange[28])-(math.deg(math.atan2(22-140,183)
 assert(tonumber(beforeHeightChange[28]) < tonumber(afterHeightChange[28]))
 assert(tonumber(afterHeightChange[27])==0 and tonumber(afterHeightChange[34])==0,"Neutral inside the dive deadband")
 local correction=radarFlightSample(9,"DIVE")
-assert(math.abs(tonumber(correction[27])-0.75*tonumber(correction[17]))<0.001)
-assert(math.abs(tonumber(correction[34])-0.4*tonumber(correction[17]))<0.001)
-local limitedCorrection=radarFlightSample(13,"DIVE")
-assert(tonumber(limitedCorrection[27])==-8 and tonumber(limitedCorrection[34])==-4)
-assert(radarFlightSample(12,"DIVE")[4]=='"radar target unavailable"')
+assert(tonumber(correction[52])<0 and tonumber(correction[27])<0)
+assert(tonumber(correction[34])==0)
+local limitedCorrection=radarFlightSample(11,"DIVE")
+assert(tonumber(limitedCorrection[27])==-12)
+assert(tonumber(limitedCorrection[34])==0)
+assert(limitedCorrection[36]=="1" and limitedCorrection[37]=="DIVE")
+assert(tonumber(limitedCorrection[38])<0)
+local lostContact=radarFlightSample(12,"DIVE")
+assert(lostContact[4]=='"radar target unavailable"' and tonumber(lostContact[27])==0 and tonumber(lostContact[28])==0)
+assert(lostContact[52]=="")
 
 -- Pitch correction in level flight is limited by approach speed on the climb side.
 missionEnv.ship.getWorldspacePosition=function() return {x=0,y=missionTick<2 and 90 or 230,z=0} end
@@ -614,30 +632,46 @@ radarLog=table.concat(logLines,"\n")
 assert(tonumber(radarFlightSample(1,"CLIMB")[28])==c2.rotationPitch)
 assert(tonumber(radarFlightSample(3,"CRUISE")[28])==-45)
 
--- Replay the latest stationary run as it crosses the range gate (ticks 282–283).
+-- Give the recorded stationary pass enough aligned samples before crossing the range gate.
 local stationaryTarget={x=4843.879,y=20.593,z=6385.631}
 missionEnv.peripheral.find=function()
     return {scanForShips=function() return {{id=42,pos=stationaryTarget}} end}
 end
 missionEnv.ship.getWorldspacePosition=function()
-    if missionTick<2 then return {x=4889.639,y=160.498,z=6577.474} end
-    if missionTick==2 then return {x=4889.169,y=160.505,z=6574.841} end
+    if missionTick<4 then return {x=4889.639,y=160.498,z=6577.474} end
+    if missionTick==4 then return {x=4889.169,y=160.505,z=6574.841} end
     return {x=stationaryTarget.x,y=160.5,z=stationaryTarget.z-1} -- Target passed without a release.
 end
 missionEnv.ship.getVelocity=function()
-    if missionTick<2 then return {x=-7.062,y=0.117,z=-39.576} end
-    if missionTick==2 then return {x=-7.053,y=0.090,z=-39.405} end
+    if missionTick<4 then return {x=-7.062,y=0.117,z=-39.576} end
+    if missionTick==4 then return {x=-7.053,y=0.090,z=-39.405} end
     return {x=-7.053,y=0.1,z=-39.405}
 end
 missionEnv.ship.getTransformationMatrix=levelMatrix
+missionTick,packets,abortTick=0,{},6
+logLines,closed={},false
+mission("42")
+radarLog=table.concat(logLines,"\n")
+assert(radarLog:find(',4,ENTRY,"Range 194.55, LOS pitch ',1,true),radarLog)
+assert(radarLog:find(',4,DIVE,"phase entered"',1,true))
+assert(radarLog:find(',5,RECOVER,"approach missed"',1,true))
+assert(not radarLog:find("release pulse sent",1,true))
+
+-- A near-target airborne start continues climbing before rejecting a slow entry.
+missionEnv.peripheral.find=function()
+    return {scanForShips=function() return {{id=42,pos={x=0,y=18,z=500}}} end}
+end
+missionEnv.ship.getWorldspacePosition=function()
+    return {x=0,y=missionTick<3 and 145 or 159,z=350}
+end
+missionEnv.ship.getVelocity=function() return {x=0,y=0,z=34} end
 missionTick,packets,abortTick=0,{},5
 logLines,closed={},false
 mission("42")
 radarLog=table.concat(logLines,"\n")
-assert(radarLog:find(',2,ENTRY,"Range 194.55, LOS pitch ',1,true),radarLog)
-assert(radarLog:find(',2,DIVE,"phase entered"',1,true))
-assert(radarLog:find(',3,RECOVER,"approach missed"',1,true))
-assert(not radarLog:find("release pulse sent",1,true))
+assert(tonumber(radarFlightSample(2,"CLIMB")[28])>0)
+assert(radarLog:find(',3,RECOVER,"approach not stable at entry"',1,true))
+assert(not radarLog:find(',DIVE,"phase entered"',1,true))
 
 local radarReleasePulses=0
 missionEnv.redstone=setmetatable({setOutput=function(side,value)
@@ -650,12 +684,13 @@ missionEnv.peripheral.find=function()
     return {scanForShips=function() return {{id=42,pos={x=0,y=18,z=500}}} end}
 end
 missionEnv.ship.getWorldspacePosition=function()
-    if radarReleasePulses>0 then return {x=0,y=150,z=420} end
+    if table.concat(logLines,"\n"):find("Small Bomb dry-run release",1,true) then return {x=0,y=150,z=420} end
     local diveTicks=math.max(0,missionTick-4)
     return {x=0,y=159-diveTicks*0.85,z=missionTick<4 and 270+10*missionTick or 315+2*diveTicks}
 end
 missionEnv.ship.getVelocity=function()
-    return {x=0,y=radarReleasePulses>0 and 1 or (missionTick>4 and -20 or 0),z=40}
+    local recovered = table.concat(logLines,"\n"):find("Small Bomb dry-run release",1,true)
+    return {x=0,y=recovered and 1 or (missionTick>4 and -20 or 0),z=40}
 end
 missionEnv.ship.getTransformationMatrix=function()
     if missionTick<=4 then return levelMatrix() end
@@ -664,25 +699,25 @@ end
 missionTick,packets,abortTick=0,{},68
 logLines,closed={},false
 mission("42")
-assert(radarReleasePulses==1 and closed and not modemOpen)
+assert(radarReleasePulses==0 and closed and not modemOpen)
 assert(logLines[#logLines]:find("Recovery complete",1,true))
 
--- Start below both the climb setpoint and the former minimum dive speed.
-missionEnv.ship.getVelocity=function() return {x=0,y=0,z=34} end
+-- An established dive still corrects at low speed.
+missionEnv.ship.getVelocity=function() return {x=0,y=0,z=missionTick<=4 and 40 or 34} end
 missionEnv.ship.getTransformationMatrix=levelMatrix
-local diveRanges={150,10,1000}
+local diveRanges={230,210,200,190,10,1500}
 missionEnv.ship.getWorldspacePosition=function()
-    return {x=0,y=145,z=500-diveRanges[math.max(1,missionTick)]}
+    return {x=0,y=159,z=500-diveRanges[math.max(1,missionTick)]}
 end
-missionTick,packets,abortTick=0,{},4
+missionTick,packets,abortTick=0,{},7
 logLines,closed={},false
 mission("42")
 radarLog=table.concat(logLines,"\n")
-assert(radarLog:find(',1,DIVE,"phase entered"',1,true))
-assert(math.abs(tonumber(radarFlightSample(1,"DIVE")[28])-(math.deg(math.atan2(18-145,150))+8))<0.001)
-local steepCommand=tonumber(radarFlightSample(2,"DIVE")[28])
-assert(steepCommand < -45 and math.abs(steepCommand-(math.deg(math.atan2(18-145,10))+8))<0.001)
-assert(tonumber(radarFlightSample(3,"DIVE")[28])==0)
+assert(radarLog:find(',4,DIVE,"phase entered"',1,true))
+assert(math.abs(tonumber(radarFlightSample(4,"DIVE")[28])-(math.deg(math.atan2(18-159,190))+8))<0.001)
+local steepCommand=tonumber(radarFlightSample(5,"DIVE")[28])
+assert(steepCommand < -45 and math.abs(steepCommand-(math.deg(math.atan2(18-159,10))+8))<0.001)
+assert(tonumber(radarFlightSample(6,"DIVE")[28])==0)
 
 -- Replay both logged underspeed abort samples after a valid entry, then force recovery.
 for _,sample in ipairs({
@@ -695,24 +730,30 @@ for _,sample in ipairs({
         return {scanForShips=function() return {{id=42,pos=sample.target}} end}
     end
     missionEnv.ship.getWorldspacePosition=function()
-        if missionTick>=3 and sample.recovery=="pullout clearance limit" then
+        if missionTick<=4 then
+            local dx,dz=sample.pos.x-sample.target.x,sample.pos.z-sample.target.z
+            local range=missionTick<4 and 210 or 190
+            local scale=range/math.sqrt(dx*dx+dz*dz)
+            return {x=sample.target.x+scale*dx,y=159,z=sample.target.z+scale*dz}
+        end
+        if missionTick>=6 and sample.recovery=="pullout clearance limit" then
             return {x=sample.pos.x,y=104,z=sample.pos.z}
         end
         return sample.pos
     end
     missionEnv.ship.getVelocity=function()
-        local scale = missionTick<2 and 1.1 or 1
-        if missionTick>=3 and sample.recovery=="dive speed limit" then scale=3 end
+        local scale = missionTick<=4 and 1.1 or 1
+        if missionTick>=6 and sample.recovery=="dive speed limit" then scale=3 end
         return {x=sample.vel.x*scale,y=sample.vel.y,z=sample.vel.z*scale}
     end
-    missionTick,packets,abortTick=0,{},5
+    missionTick,packets,abortTick=0,{},7
     logLines,closed={},false
     mission("42")
     radarLog=table.concat(logLines,"\n")
-    assert(radarLog:find(',1,DIVE,"phase entered"',1,true))
-    assert(tonumber(radarFlightSample(2,"DIVE")[11])<35)
-    assert(not radarLog:find(',2,RECOVER,',1,true))
-    assert(radarLog:find(',3,RECOVER,"'..sample.recovery..'"',1,true))
+    assert(radarLog:find(',4,DIVE,"phase entered"',1,true))
+    assert(tonumber(radarFlightSample(5,"DIVE")[11])<35)
+    assert(not radarLog:find(',5,RECOVER,',1,true))
+    assert(radarLog:find(',6,RECOVER,"'..sample.recovery..'"',1,true))
 end
 
 -- A missed scan still blocks dive entry.
@@ -742,7 +783,7 @@ missionEnv.peripheral.find=function()
     return {scanForShips=function() return {{id=42,pos={x=0,y=18,z=500}}} end}
 end
 missionEnv.ship.getWorldspacePosition=function()
-    return {x=30,y=159,z=missionTick<13 and 270 or 345}
+    return {x=missionTick<13 and 30 or 10,y=159,z=missionTick<13 and 270 or 315}
 end
 missionTick,packets,abortTick=0,{},19
 logLines,closed={},false
@@ -750,7 +791,7 @@ mission("42")
 radarLog=table.concat(logLines,"\n")
 local waiting=radarFlightSample(13,"TURN")
 assert(waiting[4]=='"waiting for radar fix"' and tonumber(waiting[27])==0)
-assert(radarLog:find(',16,DIVE,"phase entered"',1,true))
+assert(radarLog:find(',17,DIVE,"phase entered"',1,true))
 assert(not radarLog:find('radar fix expired',1,true))
 missionEnv.os.pullEventRaw=normalRadarTimer
 
@@ -807,8 +848,8 @@ assert(math.abs(tonumber(radarFlightSample(56,"DIVE")[23])-17.679)<0.02)
 local oldPullout=radarFlightSample(57,"DIVE")
 assert(oldPullout[4]=='"waiting for closer prediction"' and tonumber(oldPullout[18])==106.959)
 local releaseSample=radarFlightSample(58,"DIVE")
-assert(releaseSample[4]=='"release pulse sent before pullout"' and tonumber(releaseSample[23])<17.679)
-assert(radarReleasePulses==1 and closed and not modemOpen)
+assert(releaseSample[4]=='"dry-run release before pullout"' and tonumber(releaseSample[23])<17.679)
+assert(radarReleasePulses==0 and closed and not modemOpen)
 
 -- Sub-centimetre radar-height jitter must preserve an improving miss trend.
 do
@@ -825,8 +866,8 @@ do
     radarLog=table.concat(logLines,"\n")
     assert(radarFlightSample(55,"DIVE")[4]=='"waiting for closer prediction"')
     assert(radarFlightSample(57,"DIVE")[4]=='"waiting for closer prediction"')
-    assert(radarFlightSample(58,"DIVE")[4]=='"release pulse sent before pullout"')
-    assert(radarReleasePulses==1 and closed and not modemOpen)
+    assert(radarFlightSample(58,"DIVE")[4]=='"dry-run release before pullout"')
+    assert(radarReleasePulses==0 and closed and not modemOpen)
     missionEnv.peripheral.find=savedFind
 end
 
@@ -852,7 +893,7 @@ do
     missionEnv.peripheral.find=function()
         local radar=savedFind()
         radar.scanForEntities=function()
-            if radarReleasePulses==0 or missionTick>60 then return {} end
+            if missionTick<59 or missionTick>60 then return {} end
             return {{entity_type="entity.crusty_chunks.small_bomb_projectile",pos={4765,106,6370}}}
         end
         return radar
@@ -876,8 +917,8 @@ do
     mission("42")
     local result=table.concat(trace,"\n")
     assert(result:find("prediction_hit,",1,true) and result:find("anonymous_candidate",1,true),result)
-    assert(traceClosed and closed and not modemOpen and radarReleasePulses==1)
-    assert(table.concat(logLines,"\n"):find("release pulse sent before pullout",1,true))
+    assert(traceClosed and closed and not modemOpen and radarReleasePulses==0)
+    assert(table.concat(logLines,"\n"):find("dry-run release before pullout",1,true))
     missionEnv.loadfile,missionEnv.fs.open,missionEnv.peripheral.find=savedLoad,savedOpen,savedFind
     missionEnv.sleep,missionEnv.parallel,missionEnv.os.pullEventRaw=savedSleep,savedParallel,savedPull
 end
@@ -894,8 +935,8 @@ mission("42")
 radarLog=table.concat(logLines,"\n")
 local highRelease=radarFlightSample(53,"DIVE")
 assert(radarLog:find("max release height above surface none",1,true))
-assert(highRelease[4]=='"release pulse sent"' and tonumber(highRelease[6])>118)
-assert(math.abs(tonumber(highRelease[23])-7.274)<0.02 and radarReleasePulses==1)
+assert(highRelease[4]=='"dry-run release"' and tonumber(highRelease[6])>118)
+assert(math.abs(tonumber(highRelease[23])-7.274)<0.02 and radarReleasePulses==0)
 
 -- The same closing trajectory can have more than six degrees of bearing
 -- error close to the ship. Check both sides and an out-of-window miss.
@@ -914,7 +955,7 @@ do
             assert(miss>20 and row[4]=='"outside impact tolerance"' and radarReleasePulses==0)
         else
             assert(math.abs(tonumber(row[17]))>6 and miss<=20,table.concat(row,","))
-            assert(row[4]=='"release pulse sent"' and radarReleasePulses==1)
+            assert(row[4]=='"dry-run release"' and radarReleasePulses==0)
         end
     end
     target=original
@@ -928,12 +969,14 @@ logLines,closed={},false
 mission("42","dry-run")
 radarLog=table.concat(logLines,"\n")
 assert(logLines[1]:find("control_epoch_ms,pitch_rate,radar_epoch_ms",1,true))
+assert(logLines[1]:find("attempt,command_phase,steering_error,footprint_mode",1,true))
 assert(radarLog:find("Radar dry run. Release output disabled.",1,true))
 local dryRelease=radarFlightSample(53,"DIVE")
 assert(dryRelease[4]=='"dry-run release"' and dryRelease[23]==highRelease[23])
 assert(tonumber(dryRelease[36])==1000+53*50)
 assert(tonumber(dryRelease[37]) and tonumber(dryRelease[38])<=tonumber(dryRelease[36]))
 assert(tonumber(dryRelease[39])==1 and tonumber(dryRelease[41])==target.y)
+assert(dryRelease[45]=="1" and dryRelease[46]=="RECOVER" and dryRelease[48]=="point")
 assert(tonumber(dryRelease[44])<=tonumber(dryRelease[36]))
 assert(radarReleasePulses==0 and closed and not modemOpen)
 assert(packets[#packets].packet.throttle==0 and packets[#packets].packet.rudder==0)

@@ -1,0 +1,357 @@
+local mode, argument = ...
+local root = fs.getDir(shell.getRunningProgram())
+local service = assert(loadfile(fs.combine(root,"f6fService.lua")))()
+local existing = mode == "existing" and service.id(argument)
+assert(not mode or mode == "validate" or existing,"Usage: f6fDispatch [validate | existing <ship-id>]")
+local cfg = assert(loadfile(fs.combine(root,"f6fServiceConfig.lua")))()
+assert(commands,"Run on the ground Command Computer")
+assert(cfg.dimension:match("^[%w_.-]+:[%w_./-]+$") and cfg.schematic:match("^[%w_.%-]+%.vschem$"),
+    "Invalid dimension or server schematic name")
+local area = cfg.area
+local worldLimit = 29999000
+local function inArea(x,z,margin)
+    return area and service.number(x,area.minX+margin,area.maxX-margin)
+        and service.number(z,area.minZ+margin,area.maxZ-margin)
+end
+local configured = (existing or cfg.validatedSchematic) and type(area) == "table"
+    and service.number(area.minX,-worldLimit,worldLimit) and service.number(area.maxX,area.minX,worldLimit)
+    and service.number(area.minZ,-worldLimit,worldLimit) and service.number(area.maxZ,area.minZ,worldLimit)
+    and (existing or service.number(cfg.pasteYawOffset,-360,360))
+    and service.number(cfg.teleportEulerOffset,-360,360)
+    and service.number(cfg.spawnY,-40,295) and cfg.spawnY%1 == 0
+    and service.number(cfg.spawnRadius,400,2500) and service.number(cfg.launchSpeed,35,65)
+if mode == "validate" then
+    assert(configured,"Configure the operating area and verify the pasted schematic and launch rotations")
+    print(("Dispatcher configured for radius %d, spawn Y %d"):format(cfg.spawnRadius,cfg.spawnY))
+    return
+end
+assert(configured,"Set up and validate f6fServiceConfig.lua before starting the service")
+local radar = assert(peripheral.find("sp_radar"),"Ground radar required")
+local objectives = {use="f6f_spy",confirm="f6f_go",cancel="f6f_cancel"}
+local item = [[minecraft:spyglass{display:{Name:'{"text":"F6F Spotter","italic":false}'},f6f_spotter:1b}]]
+local stateFile = "/f6f-dispatch.state"
+local job, sessions = nil, {}
+local dim = "execute in " .. cfg.dimension .. " run "
+local function run(command) return commands.exec(dim .. command) end
+local function tell(player,message)
+    if player then commands.exec("tellraw "..player.." "..textutils.serializeJSON(message)) end
+end
+
+local function save()
+    local tmp = stateFile..".new"
+    local file = assert(fs.open(tmp,"w"))
+    file.write(textutils.serialize(job or false))
+    file.close()
+    local previous = stateFile..".prev"
+    if fs.exists(previous) then fs.delete(previous) end
+    if fs.exists(stateFile) then fs.move(stateFile,previous) end
+    fs.move(tmp,stateFile)
+end
+
+local found = fs.exists(stateFile) and stateFile or stateFile..".prev"
+if fs.exists(found) then
+    local file = assert(fs.open(found,"r"))
+    local saved = textutils.unserialize(file.readAll())
+    file.close()
+    assert(saved == false or type(saved) == "table" and type(saved.chunks) == "table"
+        and type(saved.id) == "string" and saved.id:match("^f6f_%d+$"),"Invalid dispatcher journal")
+    job = saved or nil
+end
+
+local function setPhase(phase)
+    job.phase = phase
+    save()
+end
+
+local function releaseTickets(keep)
+    for key,chunk in pairs(job.chunks) do
+        if not keep[key] then
+            local pos = ("%d %d"):format(chunk.x,chunk.z)
+            if not run("forceload query "..pos) or run("forceload remove "..pos) then
+                job.chunks[key] = nil
+                save()
+            end
+        end
+    end
+end
+
+local function leaseAround(x,z)
+    local keep = {}
+    local cx,cz = math.floor(x/16)*16,math.floor(z/16)*16
+    for dx=-32,32,16 do
+        for dz=-32,32,16 do
+            local tx,tz = cx+dx,cz+dz
+            local key = tx..":"..tz
+            keep[key] = true
+            local pos = ("%d %d"):format(tx,tz)
+            if not job.chunks[key] and not run("forceload query "..pos) then
+                job.chunks[key] = {x=tx,z=tz}
+                save()
+                assert(run("forceload add "..pos),"Could not force-load chunk "..pos)
+            end
+        end
+    end
+    releaseTickets(keep)
+end
+
+local function nearby(x,z,distance)
+    local result = {}
+    local ships = assert(radar.scanForShips(9999),"Radar scan failed")
+    for _,candidate in ipairs(ships) do
+        local id,p = service.id(candidate.id),candidate.pos
+        if id and p and (p.x-x)^2+(p.z-z)^2 <= distance^2 then result[id] = p end
+    end
+    return result
+end
+
+local function spawnClear(x,y,z)
+    for dx=-16,8,8 do
+        for dz=-16,8,8 do
+            local blocks = commands.getBlockInfos(x+dx,y-24,z+dz,x+dx+7,y+15,z+dz+7,cfg.dimension)
+            if type(blocks) ~= "table" or #blocks ~= 2560 then return false end
+            for _,block in ipairs(blocks) do
+                if block.name ~= "minecraft:air" and block.name ~= "minecraft:cave_air"
+                    and block.name ~= "minecraft:void_air" then return false end
+            end
+        end
+    end
+    return true
+end
+
+local function assign(phase)
+    local target = job.target
+    service.set("ships.s"..job.ship..".assignment",service.version,job.id,job.expiry,
+        ("%.5f"):format(target.x),("%.5f"):format(target.y),("%.5f"):format(target.z),
+        ("%.5f"):format(job.heading),phase,job.existing and "existing" or "pasted")
+end
+
+local function finish(reason)
+    job.reason = reason
+    setPhase("cleanup")
+end
+
+local function prepare()
+    if job.existing then
+        local centerX,_,centerZ = commands.getBlockPosition()
+        local pos = nearby(centerX,centerZ,9999)[job.existing]
+        assert(pos,"The existing F6F is outside radar range")
+        local x,y,z = math.floor(pos.x),math.floor(pos.y),math.floor(pos.z)
+        assert(inArea(x,z,64) and service.number(y,-40,295),"Existing F6F is outside the launch area")
+        local dx,dz = job.target.x-x,job.target.z-z
+        assert(dx*dx+dz*dz >= 400^2,"Stage the existing F6F at least 400 blocks from the coordinate")
+        leaseAround(x,z)
+        assert(spawnClear(x,y,z),"Existing F6F needs a clear airborne start")
+        job.spawn, job.ship, job.heading = {x=x,y=y,z=z},job.existing,service.heading(dx,dz)
+        setPhase("booting")
+        assign("prepare")
+        return
+    end
+    for _=1,12 do
+        local angle = math.random()*2*math.pi
+        local x = math.floor(job.target.x+cfg.spawnRadius*math.cos(angle)+0.5)
+        local z = math.floor(job.target.z+cfg.spawnRadius*math.sin(angle)+0.5)
+        if inArea(x,z,64) then
+            leaseAround(x,z)
+            sleep(0.5)
+            local baseline = nearby(x,z,48)
+            if next(baseline) == nil and spawnClear(x,cfg.spawnY,z) then
+                job.spawn = {x=x,y=cfg.spawnY,z=z}
+                job.baseline = baseline
+                job.heading = service.heading(job.target.x-x,job.target.z-z)
+                job.placeUntil = service.now()+12000
+                setPhase("placing")
+                run("vmod schem load-from-sever "..cfg.schematic)
+                run(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(
+                    x,cfg.spawnY,z,-job.heading+cfg.pasteYawOffset,job.id))
+                return
+            end
+        end
+    end
+    finish("No clear spawn at Y "..cfg.spawnY)
+end
+
+local function placement()
+    local p = job.spawn
+    local candidates = nearby(p.x,p.z,48)
+    for id in pairs(job.baseline or {}) do candidates[id] = nil end
+    local id,pos = next(candidates)
+    if id and not next(candidates,id) and math.abs(pos.y-p.y) <= 24
+        and run("vs set-static "..job.id.." true") then
+        job.ship = id
+        setPhase("booting")
+        assign("prepare")
+    elseif service.now() > job.placeUntil then
+        finish("VMod paste could not be confirmed and held")
+    end
+end
+
+local function launch(status)
+    if not status or status[2] ~= "ready" or
+        not service.number(tonumber(status[3]),service.now()-1500,service.now()) then return end
+    local p = job.spawn
+    local yaw = math.rad(job.heading)
+    setPhase("launching")
+    local selector = "@v[id="..job.ship..",limit=1]"
+    assert(run("vs set-static "..selector.." false"),"Could not release static hold")
+    assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
+        selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
+        math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
+    assign("launch")
+    setPhase("in_flight")
+end
+
+local function worker()
+    local now = service.now()
+    if job.phase == "cleanup" then
+        if job.ship then run("data remove storage "..service.storage.." ships.s"..job.ship..".assignment") end
+        releaseTickets({})
+        if not next(job.chunks) then
+            tell(job.player,{text=job.reason,color=job.success and "green" or "yellow"})
+            print(job.id..": "..job.reason)
+            job = nil
+            save()
+        end
+        return
+    end
+    if now > job.expiry then return finish("F6F request expired. Check the aircraft in game.") end
+    if job.phase == "accepted" then return prepare() end
+    if job.phase == "placing" then return placement() end
+    local status = service.get("ships.s"..job.ship..".status")
+    if status and status[1] ~= job.id then status = nil end
+    if status and (status[2] == "recovered" or status[2] == "failed") then
+        job.success = status[2] == "recovered"
+        return finish((job.success and "Recovered. Manual control." or "F6F stopped.")..
+            " Last position "..table.concat(status,", ",3))
+    end
+    if job.phase == "booting" then
+        -- VMod can unfreeze after placement, so reassert the hold during boot.
+        assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
+        local pending = service.get("ships.s"..job.ship..".assignment")
+        if not pending or pending[2] ~= job.id then assign("prepare") end
+        return launch(status)
+    end
+    -- An interrupted launch is never repeated. If the aircraft was released, track it.
+    local last = job.last or job.spawn
+    local pos = nearby(last.x,last.z,140)[job.ship]
+    if pos then
+        job.last = pos
+        local key = math.floor(pos.x/16)..":"..math.floor(pos.z/16)
+        if key ~= job.followed then
+            leaseAround(pos.x,pos.z)
+            job.followed = key
+            save()
+        end
+    end
+    if status and status[2] == "airborne" and job.phase ~= "airborne" then
+        setPhase("airborne")
+        tell(job.player,{text="F6F airborne.",color="green"})
+    end
+end
+
+local function hitBy(player)
+    local function vector(path)
+        local ok,lines = run("data get entity "..player.." "..path)
+        local list = ok and table.concat(lines," "):match("%[([^%]]+)%]")
+        local values = {}
+        if list then
+            for entry in list:gmatch("[^,]+") do
+                values[#values+1] = tonumber((entry:gsub("[fFdD]%s*$","")))
+            end
+        end
+        return values
+    end
+    local p,r = vector("Pos"),vector("Rotation")
+    if #p ~= 3 or #r ~= 2 then return end
+    local yaw,pitch = math.rad(r[1]),math.rad(r[2])
+    return service.raycast({x=p[1],y=p[2]+1.62,z=p[3]},
+        {x=-math.sin(yaw)*math.cos(pitch),y=-math.sin(pitch),z=math.cos(yaw)*math.cos(pitch)},256,
+        function(x,y,z)
+            local block = ("%d %d %d"):format(x,y,z)
+            if not run("execute if loaded "..block) then return "unloaded" end
+            if not run("execute if block "..block.." #minecraft:replaceable") then return "hit" end
+        end)
+end
+
+local function score(player,objective)
+    local ok,lines = commands.exec(("scoreboard players get %s %s"):format(player,objective))
+    return ok and tonumber(table.concat(lines," "):match("has (%-?%d+)")) or 0
+end
+local function clear(player,objective)
+    commands.exec(("scoreboard players set %s %s 0"):format(player,objective))
+    if objective ~= objectives.use then
+        commands.exec(("scoreboard players enable %s %s"):format(player,objective))
+    end
+end
+local function eligible(player)
+    for team in pairs(cfg.teams) do
+        assert(team:match("^[%w_%-]+$"),"Invalid team")
+        if run(("execute if entity @a[name=%s,team=%s,distance=0..]"):format(player,team)) then return true end
+    end
+end
+local function playerTick(player)
+    if not eligible(player) then sessions[player] = nil; return end
+    if not run(("execute if data entity %s Inventory[{id:\"minecraft:spyglass\",tag:{f6f_spotter:1b}}]"):format(player)) then
+        run("give "..player.." "..item.." 1")
+    end
+    local session = sessions[player]
+    if score(player,objectives.cancel) ~= 0 or session and session.untilAt < service.now() then
+        sessions[player] = nil
+        clear(player,objectives.cancel)
+        clear(player,objectives.confirm)
+        tell(player,{text="Designation cancelled."})
+    elseif score(player,objectives.confirm) ~= 0 then
+        clear(player,objectives.confirm)
+        if job then tell(player,{text="F6F request status: "..job.phase})
+        elseif session then
+            local acceptedAt = service.now()
+            job = {id=("f6f_%d"):format(acceptedAt),target=session.point,player=player,chunks={},
+                phase="accepted",expiry=acceptedAt+240000,existing=existing or nil}
+            save()
+            sessions[player] = nil
+            tell(player,{text="F6F preparing. Release disabled.",color="green"})
+        end
+    elseif score(player,objectives.use) > 0 then
+        clear(player,objectives.use)
+        if not run(("execute if data entity %s SelectedItem.tag.f6f_spotter"):format(player)) then return end
+        local point = hitBy(player)
+        if not point or not inArea(point.x,point.z,0) then
+            tell(player,{text="No loaded block hit in the configured area.",color="red"})
+            return
+        end
+        sessions[player] = {point=point,untilAt=service.now()+45000}
+        clear(player,objectives.confirm)
+        clear(player,objectives.cancel)
+        tell(player,{{text=("F6F coordinate %.2f, %.2f, %.2f  "):format(point.x,point.y,point.z)},
+            {text="[Confirm] ",color="green",clickEvent={action="run_command",value="/trigger "..objectives.confirm.." set 1"}},
+            {text="[Cancel]",color="red",clickEvent={action="run_command",value="/trigger "..objectives.cancel.." set 1"}}})
+    end
+end
+
+commands.exec("scoreboard objectives add "..objectives.use.." minecraft.used:minecraft.spyglass")
+for _,objective in ipairs({objectives.confirm,objectives.cancel}) do
+    commands.exec("scoreboard objectives add "..objective.." trigger")
+end
+local function runWorker()
+    while true do
+        if job then
+            local ok,err = pcall(worker)
+            if not ok then
+                print(tostring(err))
+                if job.phase ~= "cleanup" then finish("F6F fault. Review the dispatcher terminal.") end
+            end
+        end
+        sleep(0.2)
+    end
+end
+local function runSpotter()
+    while true do
+        local ok,err = pcall(function()
+            for _,p in ipairs(radar.scanForPlayers(9999) or {}) do
+                if type(p.nickname) == "string" and p.nickname:match("^[%w_]+$") then playerTick(p.nickname) end
+            end
+        end)
+        if not ok then print(tostring(err)) end
+        sleep(1)
+    end
+end
+parallel.waitForAny(runWorker,runSpotter)
