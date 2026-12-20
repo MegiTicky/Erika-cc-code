@@ -1,9 +1,22 @@
+-- Edit these settings on the ground Command Computer.
+local cfg = {
+    dimension = "minecraft:overworld",
+    teams = {Blue=true, Red=true},
+    schematic = "Aircraft_F6F_autobomber_v0.2.7_coordinate.vschem",
+    spawnY = 150,
+    spawnRadius = 800,
+    area = {minX=3300,maxX=6600,minZ=4700,maxZ=7900},
+    pasteYawOffset = nil, -- Measure on a release-disconnected test paste.
+    teleportEulerOffset = -90,
+    launchSpeed = 40,
+    validatedSchematic = false,
+}
+
 local mode, argument = ...
 local root = fs.getDir(shell.getRunningProgram())
 local service = assert(loadfile(fs.combine(root,"f6fService.lua")))()
 local existing = mode == "existing" and service.id(argument)
 assert(not mode or mode == "validate" or existing,"Usage: f6fDispatch [validate | existing <ship-id>]")
-local cfg = assert(loadfile(fs.combine(root,"f6fServiceConfig.lua")))()
 assert(commands,"Run on the ground Command Computer")
 assert(cfg.dimension:match("^[%w_.-]+:[%w_./-]+$") and cfg.schematic:match("^[%w_.%-]+%.vschem$"),
     "Invalid dimension or server schematic name")
@@ -13,20 +26,23 @@ local function inArea(x,z,margin)
     return area and service.number(x,area.minX+margin,area.maxX-margin)
         and service.number(z,area.minZ+margin,area.maxZ-margin)
 end
-local configured = (existing or cfg.validatedSchematic) and type(area) == "table"
+local configured = type(area) == "table"
     and service.number(area.minX,-worldLimit,worldLimit) and service.number(area.maxX,area.minX,worldLimit)
     and service.number(area.minZ,-worldLimit,worldLimit) and service.number(area.maxZ,area.minZ,worldLimit)
-    and (existing or service.number(cfg.pasteYawOffset,-360,360))
     and service.number(cfg.teleportEulerOffset,-360,360)
     and service.number(cfg.spawnY,-40,295) and cfg.spawnY%1 == 0
     and service.number(cfg.spawnRadius,400,2500) and service.number(cfg.launchSpeed,35,65)
+local spawnReady = cfg.validatedSchematic and service.number(cfg.pasteYawOffset,-360,360)
+local calibrationMessage = "Automatic spawn needs a verified test paste. Set pasteYawOffset and validatedSchematic in f6fDispatch.lua, or start with existing <ship-id>."
 if mode == "validate" then
-    assert(configured,"Configure the operating area and verify the pasted schematic and launch rotations")
+    assert(configured,"Check the settings at the top of f6fDispatch.lua")
     print(("Dispatcher configured for radius %d, spawn Y %d"):format(cfg.spawnRadius,cfg.spawnY))
+    if not spawnReady then print(calibrationMessage) end
     return
 end
-assert(configured,"Set up and validate f6fServiceConfig.lua before starting the service")
-local radar = assert(peripheral.find("sp_radar"),"Ground radar required")
+assert(configured,"Check the settings at the top of f6fDispatch.lua")
+if not existing and not spawnReady then print(calibrationMessage) end
+local radar = peripheral.find("sp_radar")
 local objectives = {use="f6f_spy",confirm="f6f_go",cancel="f6f_cancel"}
 local item = [[minecraft:spyglass{display:{Name:'{"text":"F6F Spotter","italic":false}'},f6f_spotter:1b}]]
 local stateFile = "/f6f-dispatch.state"
@@ -96,12 +112,24 @@ end
 
 local function nearby(x,z,distance)
     local result = {}
+    if not radar then return result end
     local ships = assert(radar.scanForShips(9999),"Radar scan failed")
     for _,candidate in ipairs(ships) do
         local id,p = service.id(candidate.id),candidate.pos
         if id and p and (p.x-x)^2+(p.z-z)^2 <= distance^2 then result[id] = p end
     end
     return result
+end
+
+local function reportedPosition(id)
+    local fields = service.get("ships.s"..id..".position")
+    if not fields or #fields ~= 4 then return end
+    local now = service.now()
+    local x,y,z = tonumber(fields[2]),tonumber(fields[3]),tonumber(fields[4])
+    if service.number(tonumber(fields[1]),now-2000,now) and service.number(x,-worldLimit,worldLimit)
+        and service.number(y,-2048,2047) and service.number(z,-worldLimit,worldLimit) then
+        return {x=x,y=y,z=z}
+    end
 end
 
 local function spawnClear(x,y,z)
@@ -133,12 +161,18 @@ end
 local function prepare()
     if job.existing then
         local centerX,_,centerZ = commands.getBlockPosition()
-        local pos = nearby(centerX,centerZ,9999)[job.existing]
-        assert(pos,"The existing F6F is outside radar range")
+        local pos = reportedPosition(job.existing) or nearby(centerX,centerZ,9999)[job.existing]
+        if not pos then
+            job.positionDeadline = job.positionDeadline or service.now()+12000
+            if service.now() > job.positionDeadline then
+                finish("No position from the selected F6F. Check its ship ID and that the onboard main ROM is running.")
+            end
+            return
+        end
         local x,y,z = math.floor(pos.x),math.floor(pos.y),math.floor(pos.z)
         assert(inArea(x,z,64) and service.number(y,-40,295),"Existing F6F is outside the launch area")
         local dx,dz = job.target.x-x,job.target.z-z
-        assert(dx*dx+dz*dz >= 400^2,"Stage the existing F6F at least 400 blocks from the coordinate")
+        assert(dx ~= 0 or dz ~= 0,"Choose a coordinate horizontally offset from the F6F")
         leaseAround(x,z)
         assert(spawnClear(x,y,z),"Existing F6F needs a clear airborne start")
         job.spawn, job.ship, job.heading = {x=x,y=y,z=z},job.existing,service.heading(dx,dz)
@@ -146,6 +180,8 @@ local function prepare()
         assign("prepare")
         return
     end
+    if not radar then return finish("Automatic VMod spawning needs a radar to confirm the new ship. Existing mode works without one.") end
+    if not spawnReady then return finish(calibrationMessage) end
     for _=1,12 do
         local angle = math.random()*2*math.pi
         local x = math.floor(job.target.x+cfg.spawnRadius*math.cos(angle)+0.5)
@@ -232,7 +268,7 @@ local function worker()
     end
     -- An interrupted launch is never repeated. If the aircraft was released, track it.
     local last = job.last or job.spawn
-    local pos = nearby(last.x,last.z,140)[job.ship]
+    local pos = reportedPosition(job.ship) or nearby(last.x,last.z,140)[job.ship]
     if pos then
         job.last = pos
         local key = math.floor(pos.x/16)..":"..math.floor(pos.z/16)
@@ -302,6 +338,8 @@ local function playerTick(player)
     elseif score(player,objectives.confirm) ~= 0 then
         clear(player,objectives.confirm)
         if job then tell(player,{text="F6F request status: "..job.phase})
+        elseif session and not (existing or spawnReady) then
+            tell(player,{text=calibrationMessage,color="yellow"})
         elseif session then
             local acceptedAt = service.now()
             job = {id=("f6f_%d"):format(acceptedAt),target=session.point,player=player,chunks={},
@@ -346,8 +384,16 @@ end
 local function runSpotter()
     while true do
         local ok,err = pcall(function()
-            for _,p in ipairs(radar.scanForPlayers(9999) or {}) do
-                if type(p.nickname) == "string" and p.nickname:match("^[%w_]+$") then playerTick(p.nickname) end
+            local listed,lines = commands.exec("list")
+            local names = listed and type(lines) == "table" and tostring(lines[1]):match(":%s*(.*)$")
+            if names then
+                for name in names:gmatch("[^,%s]+") do
+                    if name:match("^[%w_]+$") then playerTick(name) end
+                end
+            elseif radar then
+                for _,p in ipairs(radar.scanForPlayers(9999) or {}) do
+                    if type(p.nickname) == "string" and p.nickname:match("^[%w_]+$") then playerTick(p.nickname) end
+                end
             end
         end)
         if not ok then print(tostring(err)) end

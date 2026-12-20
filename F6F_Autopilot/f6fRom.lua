@@ -195,9 +195,18 @@ local function runMain()
         end
     end
     local function keepReady()
+        local lastPosition = 0
         while true do
             sleep(0.2)
             if turret and not multiple and not flying and lastAck then control(0,0) end
+            local now = service.now()
+            if now-lastPosition >= 500 then
+                lastPosition = now
+                local pos = ship.getWorldspacePosition()
+                local ok,problem = pcall(service.set,owned..".position",now,
+                    ("%.2f"):format(pos.x),("%.2f"):format(pos.y),("%.2f"):format(pos.z))
+                if not ok then print(tostring(problem)) end
+            end
         end
     end
     neutral()

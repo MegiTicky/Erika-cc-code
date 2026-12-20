@@ -6,15 +6,15 @@ aircraft stays in the world and the service reports its last coordinates.
 
 ## Ground Command Computer
 
-Install `f6fDispatch.lua`, `f6fService.lua`, and `f6fServiceConfig.lua` in the
-same directory. Attach a Some Peripherals radar. Set the operating area in
-`f6fServiceConfig.lua` and restrict the eligible Minecraft teams there. Keep
+Install `f6fDispatch.lua` and `f6fService.lua` in the same directory.
+Attach a Some Peripherals radar for automatic VMod spawning. Edit the operating area and eligible
+Minecraft teams at the top of `f6fDispatch.lua`. Keep
 one dispatcher running per world. Use a persistent computer because the
 dispatcher writes `/f6f-dispatch.state` and its backup.
 
-For the first test, stage the F6F in clear air within radar range and at least
-400 blocks from the selected coordinate. Hold the ship static and start both
-ROMs manually. Find the ship ID from `ship.getId()` or the VS ship list.
+For the first test, stage the F6F in clear air. Hold the ship static and start
+both ROMs manually. Find the ship ID from `ship.getId()` or the VS ship list.
+Without ground radar, use ROM release `f6f-v0.1.2` or later for position reports.
 
 ```text
 f6f/f6fDispatch existing <ship-id>

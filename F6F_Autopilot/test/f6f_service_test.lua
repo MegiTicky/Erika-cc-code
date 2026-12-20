@@ -1,6 +1,4 @@
 local service = dofile("f6fService.lua")
-local config = dofile("f6fServiceConfig.lua")
-assert(config.spawnY == 150 and config.schematic == "Aircraft_F6F_autobomber_v0.2.7_coordinate.vschem")
 
 local origin = {x=-3.25,y=18.62,z=2.5}
 local point = assert(service.raycast(origin,{x=0,y=-1,z=0},16,function(x,y,z)
@@ -87,7 +85,7 @@ local function runDispatcher(mode)
     local storage,files,tickets = {},{},{}
     local scores = {f6f_spy=1}
     local selected = mode == "existing" and "101" or "102"
-    local shipPos = mode == "existing" and {x=0,y=150,z=-800} or nil
+    local shipPos
     local radio = {
         scanForPlayers=function() return {{nickname="Tester"}} end,
         scanForShips=function() return shipPos and {{id=selected,pos=shipPos}} or {} end,
@@ -108,14 +106,8 @@ local function runDispatcher(mode)
         end,
     }
     env.shell = {getRunningProgram=function() return "f6fDispatch.lua" end}
-    env.peripheral = {find=function() return radio end}
+    env.peripheral = {find=function() if mode ~= "existing" then return radio end end}
     env.loadfile = function(name)
-        if name == "f6fServiceConfig.lua" then return function()
-            local cfg=dofile(name)
-            cfg.area,cfg.validatedSchematic,cfg.pasteYawOffset =
-                {minX=-1500,maxX=1500,minZ=-1500,maxZ=1500},true,0
-            return cfg
-        end end
         return setfenv(assert(loadfile(name)),env)
     end
     env.textutils = {serialize=function(value) return value end,unserialize=function(value) return value end,
@@ -129,6 +121,7 @@ local function runDispatcher(mode)
         end,
         exec=function(command)
             command=command:gsub("^execute in minecraft:overworld run ","")
+            if command=="list" then return true,{"There are 1 of a max of 20 players online: Tester"} end
             local score=command:match("^scoreboard players get Tester (%w[%w_]+)$")
             if score then return true,{"Tester has "..(scores[score] or 0)} end
             score=command:match("^scoreboard players set Tester (%w[%w_]+) 0$")
@@ -168,6 +161,7 @@ local function runDispatcher(mode)
                 return true
             end
             field=command:match("^data get storage f6f:coordinate_service ([%w_.]+)$")
+            if field=="ships.s101.position" then return true,{"value: '"..time.."|0|150|-120'"} end
             if field then return storage[field] ~= nil,{"value: '"..(storage[field] or "").."'"} end
             field=command:match("^data remove storage f6f:coordinate_service ([%w_.]+)$")
             if field then storage[field]=nil; return true end
@@ -189,7 +183,13 @@ local function runDispatcher(mode)
             time=time+100
         end
     end}
-    setfenv(assert(loadfile("f6fDispatch.lua")),env)(mode,selected)
+    local file = assert(io.open("f6fDispatch.lua","r"))
+    local source = file:read("*a")
+    file:close()
+    source = source:gsub("area = {[^}]+}", "area = {minX=-1500,maxX=1500,minZ=-1500,maxZ=1500}",1)
+        :gsub("pasteYawOffset = nil","pasteYawOffset = 0",1)
+        :gsub("validatedSchematic = false","validatedSchematic = true",1)
+    setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)(mode,selected)
     assert(announced and teleported and ((mode=="existing") ~= placed) and not next(tickets) and removed>0,
         ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
             tostring(mode),tostring(placed),tostring(teleported),tostring(announced),removed))

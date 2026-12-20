@@ -237,7 +237,7 @@ local function retryFixture(options,config)
 end
 
 function trials.coordinate(controller,simulate,describe)
-    local config = dofile("f6fServiceConfig.lua")
+    local config = {spawnY=150,spawnRadius=800}
     local base = retryFixture({name="coordinate launch"},dofile("autoPilotF6F.config.lua"))
     local point = {x=121.25,y=8,z=-107.75,tolerance=20}
     local altitude = point.y-1+142
