@@ -1,6 +1,14 @@
 -- JPCreate2.5 F6F single-pass autopilot. See autoPilotF6F.config.lua.
 local CELL = 8
 local TICK = 0.05
+local RADAR_SCAN_INTERVAL = 0.2
+local RADAR_FIX_MAX_AGE_MS = 600
+local RADAR_APPROACH_LOSS_MS = 1200
+local RADAR_MAX_CLIMB_PITCH = 45
+local RADAR_DIVE_OFFSET = 8
+local COURSE_REACQUIRE_ERROR = 20
+local TURN_REACQUIRE_ERROR = 6
+local RECOVERY_STOPPED_MS = 1000
 local AIR = { ["minecraft:air"] = true, ["minecraft:cave_air"] = true, ["minecraft:void_air"] = true }
 local AXES = { ["+x"] = {x=1,y=0,z=0}, ["-x"] = {x=-1,y=0,z=0},
     ["+z"] = {x=0,y=0,z=1}, ["-z"] = {x=0,y=0,z=-1} }
@@ -314,9 +322,10 @@ local function impactSegment(cells, x, y, z, dx, dy, dz)
     end
 end
 
-local function traceImpact(cells, p, dx, dy, dz, flatY)
+local function traceImpact(cells, p, dx, dy, dz, flatY, observe)
     local x, y, z = p.x, p.y, p.z
     for tick = 1, 240 do
+        if observe then observe(tick-1,x,y,z) end
         if flatY then
             if y+dy <= flatY then
                 local fraction = (flatY-y)/dy
@@ -347,10 +356,26 @@ local function predict(cells, s, rack, facing)
     return traceImpact(cells,p,dx,dy,dz)
 end
 
-local function predictSmallBomb(s, flatY)
+local function predictSmallBomb(s, flatY, observe)
     -- Keep the center-of-gravity approximation from the frozen drop. VS inheritance is provisional.
     return traceImpact(nil,s.pos,s.vel.x*TICK+0.2*s.forward.x,
-        s.vel.y*TICK+0.2*s.forward.y,s.vel.z*TICK+0.2*s.forward.z,flatY)
+        s.vel.y*TICK+0.2*s.forward.y,s.vel.z*TICK+0.2*s.forward.z,flatY,observe)
+end
+
+local RADAR_DIVE_DESCENT_ACCEL = 20 -- Rounded up from the measured descent response, blocks/s^2.
+
+local function projectedPulloutMargin(y, vy, baseFloor, controlDelay, seconds)
+    local descent = math.max(0,-vy)
+    local futureDescent = descent+RADAR_DIVE_DESCENT_ACCEL*seconds
+    local futureY = y-(descent+futureDescent)*seconds*0.5
+    return futureY-baseFloor-futureDescent*controlDelay
+end
+
+local function nextSmallBombMiss(target, hit, now, previous, oldest)
+    if not previous or not oldest or now <= previous.at or previous.at <= oldest.at
+        or now-previous.at > 2*TICK*1000 or previous.at-oldest.at > 2*TICK*1000 then return end
+    local step = TICK*1000/(now-oldest.at)
+    return length(hit.x+(hit.x-oldest.x)*step-target.x,hit.z+(hit.z-oldest.z)*step-target.z)
 end
 
 local function rackBlock(c, rack, offset)
@@ -373,6 +398,10 @@ local function setControls(c, s, bank, pitch, throttle, pull, quietRoll)
     local rollOut = c.rollGain*(bank-s.roll) - c.rollDamping*s.rollRate
     if quietRoll then rollOut = 0 end
     local pitchOut = c.pitchGain*(pitch-s.pitch) - c.pitchDamping*s.pitchRate + (pull or 0)
+    if c.dryRun and c.trial then
+        local authority = clamp((40/math.max(20,s.speed))^2,0.3,2)
+        rollOut,pitchOut = authority*rollOut,authority*pitchOut
+    end
     local out = c.outputs
     local function split(n, positive, negative)
         local pos, neg = math.floor(clamp(n,0,15)+0.5), math.floor(clamp(-n,0,15)+0.5)
@@ -394,11 +423,12 @@ local function remoteLink(id)
     assert(finite(id) and id >= 0 and id < 65533 and id % 1 == 0, "Invalid remoteComputer ID")
     local opened = not rednet.isOpen("right")
     if opened then rednet.open("right") end
-    local sequence, lastSend, rudder = 0, nil, 0
+    local sequence, lastSend, rudder, sentThrottle, sentAt = 0, nil, 0, nil, nil
     local function send(throttle, angle)
         sequence = sequence+1
+        sentAt = os.epoch("utc")
         assert(rednet.isOpen("right") and rednet.send(id, {
-            throttle=throttle, rudder=angle, sentAt=os.epoch("utc"), sequence=sequence,
+            throttle=throttle, rudder=angle, sentAt=sentAt, sequence=sequence,
         }, "f6f-remote-v1"), "Right modem could not send to ROM " .. id)
     end
     return {
@@ -410,10 +440,11 @@ local function remoteLink(id)
                 else
                     rudder = 0
                 end
-                send(math.floor(clamp(throttle,0,15)+0.5),rudder)
+                sentThrottle = math.floor(clamp(throttle,0,15)+0.5)
+                send(sentThrottle,rudder)
                 lastSend = now
             end
-            return rudder
+            return rudder,sentThrottle,sentAt
         end,
         close=function()
             if not pcall(send,0,0) then print("ROM neutral send failed. Receiver watchdog will cut throttle.") end
@@ -442,7 +473,9 @@ local function coordinatedBank(state, error, usingTrack, gap, s, maxBank)
     -- A brief drop in waypoint error can otherwise level the wings with 10 degrees still to go.
     local rollOut = distance <= 4 and state.errorRate*error < 0 and math.abs(state.errorRate)*0.35 >= distance
     if state.holding then
-        if distance >= 2 and not rollOut and math.abs(s.roll) <= 3 and math.abs(s.rollRate) < 10 then
+        local wingsSettled = math.abs(s.roll) <= 3 and math.abs(s.rollRate) < 10
+        local driftingAway = distance >= TURN_REACQUIRE_ERROR and state.errorRate*error >= 0
+        if distance >= 2 and not rollOut and (wingsSettled or driftingAway) then
             state.driftTicks = state.driftDirection == direction and state.driftTicks+1 or 1
             state.driftDirection = direction
             if state.driftTicks >= 3 then state.holding = false end
@@ -459,9 +492,9 @@ local function coordinatedBank(state, error, usingTrack, gap, s, maxBank)
     return (state.opposite or direction)*clamp(math.max(distance*1.15,minimumBank),0,maxBank), false
 end
 
-local function openDropLog()
+local function openDropLog(dryRun)
     local start = os.epoch("utc")
-    local name = ("f6f_drop_%d.csv"):format(start)
+    local name = (dryRun and "f6f_dry_run_%d.csv" or "f6f_drop_%d.csv"):format(start)
     local file, err = fs.open(name,"w")
     if not file then
         print("Could not open drop log: " .. tostring(err))
@@ -477,9 +510,18 @@ local function openDropLog()
         if not ok then
             active = false
             print("Drop log stopped: " .. tostring(why))
+            if dryRun then error(why,0) end
         end
     end
-    write("seconds,tick,phase,decision,x,y,z,vx,vy,vz,speed,track,heading,pitch,bank,distance,track_error,pullout_y,impact_x,impact_y,impact_z,impact_s,miss,stable_ticks,clearance,control_gap_s,bank_cmd,pitch_cmd,roll_rate,roll_left_out,roll_right_out,pitch_up_out,pitch_down_out,rudder_cmd,throttle_cmd",true)
+    local header = "seconds,tick,phase,decision,x,y,z,vx,vy,vz,speed,track,heading,pitch,bank,distance,track_error,pullout_y,impact_x,impact_y,impact_z,impact_s,miss,stable_ticks,clearance,control_gap_s,bank_cmd,pitch_cmd,roll_rate,roll_left_out,roll_right_out,pitch_up_out,pitch_down_out,rudder_cmd,throttle_cmd"
+    if dryRun then
+        header = header .. ",control_epoch_ms,pitch_rate,radar_epoch_ms,radar_available,radar_x,radar_y,radar_z,remote_throttle,remote_send_epoch_ms"
+    end
+    local opened, why = pcall(write,header,true)
+    if not opened then
+        pcall(file.close)
+        error(why,0)
+    end
     print("Drop log: " .. name)
     return function(tick, phase, decision, data)
         local prefix = ('%.3f,%s,%s,"%s",'):format((os.epoch("utc")-start)/1000,tick or "",phase,
@@ -492,34 +534,111 @@ local function openDropLog()
                 data.stable,data.clearance,data.gap,data.bank,data.pitch,s.rollRate,data.left,data.right,
                 data.up,data.down,data.rudder,data.throttle}
         end
-        for i=1,31 do fields[i] = finite(fields[i]) and ("%.3f"):format(fields[i]) or "" end
+        for i=1,31 do
+            local format = dryRun and (i <= 11 or i == 25) and "%.9g" or "%.3f"
+            fields[i] = finite(fields[i]) and format:format(fields[i]) or ""
+        end
+        if dryRun then
+            local radar = data and data.radar
+            local pos = radar and radar.position
+            local extra = {data and data.now,data and data.s.pitchRate,radar and radar.sampledAt,
+                radar and (radar.available and 1 or 0),pos and pos.x,pos and pos.y,pos and pos.z,
+                data and data.sentThrottle,data and data.lastSend}
+            for i=1,9 do
+                local format = (i == 2 or i >= 5 and i <= 7) and "%.17g" or "%.0f"
+                fields[31+i] = finite(extra[i]) and format:format(extra[i]) or ""
+            end
+        end
         write(prefix .. table.concat(fields,","),not data or tick % 20 == 0)
     end, function()
         local ok, why = pcall(file.close)
         if not ok then print("Could not close drop log: " .. tostring(why)) end
-    end
+    end, start
 end
 
-local function runFlight(c, route, map, rack, altitude, survey, groundStart, link, smallBombDrop, log)
+local function decimalShipId(id)
+    local normalized = tostring(id):gsub("^0+(%d)", "%1")
+    return normalized
+end
+
+local function scanRadarTarget(radar, target)
+    local sampledAt = os.epoch("utc")
+    local ok, results = pcall(radar.scanForShips, 2500)
+    if not ok or type(results) ~= "table" then
+        target.available = false
+        return "radar scan failed"
+    end
+    for _, contact in ipairs(results) do
+        if type(contact) == "table" and decimalShipId(contact.id) == target.id then
+            local pos = contact.pos
+            if type(pos) == "table" and finite(pos.x) and finite(pos.y) and finite(pos.z) then
+                target.position = {x=pos.x, y=pos.y, z=pos.z}
+                target.sampledAt, target.available = sampledAt, true
+                return
+            end
+            target.available = false
+            return "invalid radar coordinates"
+        end
+    end
+    target.available = false
+    return "ship not found in radar scan"
+end
+
+local function updateShipMotion(motion, radar)
+    local time = radar.sampledAt
+    if motion.time == time then return end
+    local dt = motion.time and (time-motion.time)/1000
+    local pos = radar.position
+    if dt and dt > 0 and dt < RADAR_FIX_MAX_AGE_MS/1000 then
+        local blend = dt/(0.25+dt)
+        local vx, vz = (pos.x-motion.x)/dt, (pos.z-motion.z)/dt
+        -- Require two consecutive moving scans before responding to a position jump.
+        local active = length(vx,vz) > 0.5
+        motion.confirmed = motion.active and active
+        if not motion.active or not active then motion.vx, motion.vz = 0, 0 end
+        motion.active = active
+        motion.vx = motion.vx+blend*(vx-motion.vx)
+        motion.vz = motion.vz+blend*(vz-motion.vz)
+    else
+        motion.confirmed, motion.active = false, false
+        motion.vx, motion.vz = 0, 0
+    end
+    motion.time, motion.x, motion.z = time, pos.x, pos.z
+end
+
+local function runFlight(c, route, map, rack, altitude, survey, groundStart, link, smallBombDrop, log, radarTarget)
     local levelDrop = smallBombDrop and c.smallBombLevelDrop
     local approachAltitudeTolerance = levelDrop and 20 or c.altitudeTolerance
-    local altitudeGain = levelDrop and 0.55 or 0.35
+    local altitudeGain = radarTarget and 0.75 or (levelDrop and 0.55 or 0.35)
     local approachSteering, passedCloseToTarget = false, false
-    local phase, phaseTicks, totalTicks, stable = groundStart and "TAKEOFF" or "CLIMB", 0, 0, 0
+    local holdApproachTrack = false
+    local phase, totalTicks, stable = groundStart and "TAKEOFF" or "CLIMB", 0, 0
     local releaseTicks, releaseDone = 0, false
+    local diveStartedAt
+    local minimumDiveSeconds = smallBombDrop and c.smallBombMinimumDiveSeconds or 0
+    local maximumReleaseY = smallBombDrop and c.smallBombMaximumReleaseHeight
+        and c.targetY+1+c.smallBombMaximumReleaseHeight
+    local recoveryAltitude = smallBombDrop and c.smallBombRecoveryHeight
+        and c.targetY+c.smallBombRecoveryHeight or altitude
     local recoverTrack, recoverHeight, closestPrediction
+    local previousPrediction, oldestPrediction, predictionHeight
+    local dropClimbPitch = radarTarget and c.climbPitch or 8
     local flat = c.flatTerrainMode
     local flatFloor = flat and (c.targetY+c.flatMinimumAboveTarget+c.aircraftDepth)
     local clearedStart = not groundStart
     local turnState = {}
+    local shipMotion = {}
     local pitchDownSince, pitchAtLimit
+    local startedAt = os.epoch("utc")
+    local phaseStartedAt, stoppedSince = startedAt, nil
     local function enter(nextPhase, reason)
-        phase, phaseTicks, stable = nextPhase, 0, 0
+        phase, stable = nextPhase, 0
+        phaseStartedAt = os.epoch("utc")
         print(nextPhase .. (reason and " - " .. reason or ""))
         if log then log(totalTicks,phase,reason or "phase entered") end
     end
     local function recover(s, reason, height)
-        recoverTrack, recoverHeight = s.track, math.max(altitude,height or altitude)
+        recoverTrack, recoverHeight = s.track, math.max(recoveryAltitude,height or recoveryAltitude)
         enter("RECOVER",reason)
         if smallBombDrop and not releaseDone then
             print(closestPrediction and ("No drop. Closest prediction was %.1f blocks off."):format(closestPrediction)
@@ -528,6 +647,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     end
     local timer = os.startTimer(TICK)
     local lastControl, maxControlGap = os.epoch("utc"), 0
+    local recentControlGaps = {}
     if log then log(0,phase,"phase entered") end
     while true do
         local event, id = os.pullEventRaw()
@@ -542,7 +662,33 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             survey.stats.maxControlGap = maxControlGap
             local s = telemetry(c)
             survey.position, survey.track, survey.speed, survey.phase = s.pos, s.track, s.speed, phase
-            phaseTicks, totalTicks = phaseTicks+1,totalTicks+1
+            totalTicks = totalTicks+1
+            local controlInterval = math.max(TICK,gap)
+            if radarTarget then
+                recentControlGaps[(totalTicks-1)%20+1] = gap
+                for _, recentGap in ipairs(recentControlGaps) do
+                    controlInterval = math.max(controlInterval,recentGap)
+                end
+            end
+            local targetAvailable = true
+            local radarSnapshot
+            if c.dryRun and radarTarget then
+                radarSnapshot = {position=radarTarget.position,sampledAt=radarTarget.sampledAt,available=radarTarget.available}
+            end
+            if radarTarget and not releaseDone and phase ~= "RECOVER" then
+                local age = now-radarTarget.sampledAt
+                targetAvailable = radarTarget.available and age < RADAR_FIX_MAX_AGE_MS
+                if targetAvailable then updateShipMotion(shipMotion,radarTarget)
+                else shipMotion = {} end
+                route.target = radarTarget.position
+                -- A slow scan can finish just after the control tick. Wait wings-level
+                -- on the approach, while keeping the dive and release freshness limit.
+                local lossLimit = phase == "DIVE" and RADAR_FIX_MAX_AGE_MS or RADAR_APPROACH_LOSS_MS
+                if age >= lossLimit then
+                    if phase == "TAKEOFF" then return "Radar fix expired during takeoff" end
+                    recover(s,"radar fix expired")
+                end
+            end
             if releaseTicks > 0 then
                 releaseTicks = releaseTicks-1
                 if releaseTicks == 0 then
@@ -556,11 +702,29 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             local targetDistance = length(targetDX,targetDZ)
             local targetBearing = targetDistance > 0.01 and heading(targetDX,targetDZ) or s.track
             local targetError = signedAngle(targetBearing-s.track)
+            local steeringError = targetError
+            local moving = shipMotion.confirmed and length(shipMotion.vx,shipMotion.vz) > 0.5
+            -- Match the ship's sideways speed while closing along the radar bearing.
+            if moving and s.speed >= 20 and targetDistance > 1 then
+                local lateral = (targetDX*shipMotion.vz-targetDZ*shipMotion.vx)/targetDistance
+                steeringError = signedAngle(targetError+math.deg(math.asin(clamp(lateral/s.speed,-0.5,0.5))))
+            end
+            local sidewaysOffset = targetDistance*math.abs(math.sin(math.rad(targetError)))
             local closingSpeed = targetDistance > 0.01 and
                 (targetDX*s.vel.x+targetDZ*s.vel.z)/targetDistance or 0
             local desiredTrack, desiredPitch, bank, pull = route.startTrack, 0, 0, 0
-            local altitudePitch = clamp((altitude-s.pos.y)*altitudeGain-s.vel.y*0.6,-c.climbPitch,c.climbPitch)
+            local climbLimit = c.climbPitch
+            if radarTarget then
+                local authority = clamp((s.speed-c.rotationSpeed)/math.max(1,c.minTurnSpeed-c.rotationSpeed),0,1)
+                climbLimit = c.rotationPitch+(c.climbPitch-c.rotationPitch)*authority
+            end
+            local altitudePitch = clamp((altitude-s.pos.y)*altitudeGain-s.vel.y*0.6,-c.climbPitch,climbLimit)
             local entryStable
+            local dropFloor, dropHit, dropTime, dropMiss, dropDecision
+            local projectedShip
+            if not targetAvailable and phase ~= "DIVE" and phase ~= "RECOVER" then
+                dropDecision = "waiting for radar fix"
+            end
             local cruisePower = c.cruiseThrottle + c.throttleGain*(c.cruiseSpeed-s.speed)
             local throttle = cruisePower
             local lookahead = advance(s.pos,direction(s.track),s.speed*c.controlDelay)
@@ -572,7 +736,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             if phase ~= "TAKEOFF" and phase ~= "RECOVER" then
                 if survey.stats.error then recover(s,"terrain scanner failed: " .. survey.stats.error)
                 elseif gap > c.controlDelay then recover(s,"flight control delayed")
-                elseif totalTicks*TICK >= c.flightTimeout then recover(s,"flight timeout")
+                elseif now-startedAt >= c.flightTimeout*1000 then recover(s,"flight timeout")
                 elseif not localTop then recover(s,"outside surveyed terrain")
                 elseif flat and clearedStart and s.pos.y <= flatFloor+delayLoss then
                     recover(s,"flat altitude floor",flatFloor+c.recoveryLoss+delayLoss)
@@ -581,19 +745,38 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 end
             end
 
+            local radarPitch
+            if radarTarget then
+                local losPitch = math.deg(math.atan2(route.target.y-s.pos.y,targetDistance))
+                radarPitch = math.min(losPitch+RADAR_DIVE_OFFSET,0)
+                if targetAvailable and (phase == "CLIMB" or phase == "TURN" or phase == "CRUISE") and
+                    targetDistance <= c.diveEntryDistance and targetDistance >= 1 and closingSpeed > 0 and
+                    s.speed <= c.maxDiveSpeed and s.pos.y > flatFloor+c.recoveryLoss+delayLoss then
+                    if math.abs(targetError) > COURSE_REACQUIRE_ERROR then
+                        dropDecision = "waiting for approach alignment"
+                    else
+                        if log then
+                            log(totalTicks,"ENTRY",("Range %.2f, LOS pitch %.2f, commanded pitch %.2f")
+                                :format(targetDistance,losPitch,radarPitch))
+                        end
+                        enter("DIVE")
+                    end
+                end
+            end
+
             if phase == "TAKEOFF" then
                 if survey.stats.error then return "Terrain scanner failed during takeoff: " .. survey.stats.error end
                 if gap > c.controlDelay then return "Flight control delayed during takeoff" end
                 if not localTop then return "Takeoff corridor outside surveyed terrain" end
-                if phaseTicks*TICK >= c.takeoffTimeout then return "Rotation speed not reached" end
+                if now-phaseStartedAt >= c.takeoffTimeout*1000 then return "Rotation speed not reached" end
                 throttle = 15
                 if s.speed >= c.rotationSpeed then
                     enter("CLIMB")
-                    desiredPitch = smallBombDrop and math.min(c.rotationPitch,8) or c.rotationPitch
+                    desiredPitch = smallBombDrop and math.min(c.rotationPitch,dropClimbPitch) or c.rotationPitch
                 end
             elseif phase == "CLIMB" then
                 if smallBombDrop then
-                    desiredPitch = math.min(altitudePitch,8)
+                    desiredPitch = math.min(altitudePitch,dropClimbPitch)
                 else
                     desiredPitch = s.pos.y < altitude-2*c.altitudeTolerance and (c.missionClimbPitch or c.climbPitch)
                         or altitudePitch
@@ -603,20 +786,22 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     if c.flightOnly then desiredTrack = targetBearing end
                 end
             elseif c.flightOnly and (phase == "TURN" or phase == "CRUISE") then
-                desiredPitch = smallBombDrop and math.min(altitudePitch,8) or altitudePitch
+                desiredPitch = smallBombDrop and math.min(altitudePitch,dropClimbPitch) or altitudePitch
                 desiredTrack = targetBearing
-                local aligned = math.abs(targetError) <= c.trackTolerance and
-                    math.abs(s.roll) <= c.bankTolerance and math.abs(s.pos.y-altitude) <= approachAltitudeTolerance and
-                    s.speed >= c.minDiveSpeed and s.speed <= c.maxDiveSpeed and closingSpeed > 0
+                local aligned = targetAvailable and math.abs(targetError) <= c.trackTolerance and
+                    math.abs(s.roll) <= c.bankTolerance and
+                    (radarTarget or math.abs(s.pos.y-altitude) <= approachAltitudeTolerance) and
+                    s.speed >= c.minDiveSpeed and s.speed <= c.maxDiveSpeed and closingSpeed > 0 and
+                    (not radarTarget or sidewaysOffset <= 10)
                 if aligned then stable=stable+1 else stable=0 end
                 if phase == "TURN" and aligned then
                     enter("CRUISE")
                     stable=1
-                    approachSteering = levelDrop
-                elseif phase == "CRUISE" and math.abs(targetError) > c.trackTolerance*(link and 1 or 2) then
+                    approachSteering = smallBombDrop
+                elseif phase == "CRUISE" and targetAvailable and math.abs(targetError) > c.trackTolerance*(link and 1 or 2) then
                     enter("TURN")
                 end
-                if not levelDrop and targetDistance <= c.diveEntryDistance then
+                if not radarTarget and not levelDrop and targetAvailable and targetDistance <= c.diveEntryDistance then
                     entryStable = stable
                     if phase ~= "CRUISE" or stable < c.stableTicks then
                         recover(s,"approach not stable at entry")
@@ -656,7 +841,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 end
             end
 
-            local dropFloor, dropHit, dropTime, dropMiss, dropDecision
             local samplePhase = phase
             local checkSmallBomb = levelDrop and phase == "CRUISE" and not releaseDone
             if levelDrop and releaseDone and releaseTicks == 0 then
@@ -670,17 +854,19 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 end
             end
             if phase == "DIVE" then
+                diveStartedAt = diveStartedAt or now
                 local reserve = c.recoveryDistance + s.speed*c.controlDelay
                 local endPoint = advance(s.pos,direction(s.track),reserve)
                 local top = flat and c.targetY or corridorTop(map,s.pos,endPoint,c.aircraftRadius)
                 local floor = top and (flat and flatFloor or top+c.aircraftDepth+c.clearanceMargin)+c.recoveryLoss+delayLoss
                 desiredTrack = c.flightOnly and targetBearing or c.approachHeading
-                desiredPitch, throttle = -c.divePitch, math.min(c.diveThrottle,cruisePower)
+                desiredPitch = radarPitch or -c.divePitch
+                throttle = math.min(c.diveThrottle,cruisePower)
                 dropFloor = floor
                 if not floor or s.pos.y <= floor then
                     dropDecision = "pullout clearance limit"
                     recover(s,dropDecision,floor)
-                elseif s.speed < c.minDiveSpeed or s.speed > c.maxDiveSpeed then
+                elseif s.speed > c.maxDiveSpeed or (not radarTarget and s.speed < c.minDiveSpeed) then
                     dropDecision = "dive speed limit"
                     recover(s,dropDecision)
                 elseif (c.flightOnly and (targetDistance < 1 or closingSpeed <= 0)) or
@@ -709,34 +895,101 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     end
                 end
             end
-            if checkSmallBomb then
-                local hit, ticks = predictSmallBomb(s,c.targetY+1)
+            if checkSmallBomb and targetAvailable then
+                c.sampleBombs = true
+                local impactHeight = radarTarget and route.target.y or c.targetY+1
+                -- Radar ship heights fluctuate slightly even while stationary.
+                -- Anchor the history height until its accumulated change is
+                -- meaningful, while predicting against the current height.
+                if not predictionHeight or math.abs(predictionHeight-impactHeight) > 0.01 then
+                    if predictionHeight and log and c.bombRecorder then
+                        log(totalTicks,"PREDICTION",("History reset: surface Y %.17g to %.17g"):format(predictionHeight,impactHeight))
+                    end
+                    previousPrediction, oldestPrediction, predictionHeight = nil, nil, impactHeight
+                end
+                local hit, ticks
+                if not radarTarget or s.pos.y > impactHeight then
+                    hit, ticks = predictSmallBomb(s,impactHeight)
+                end
                 dropDecision = "no predicted impact"
                 if hit then
-                    local miss = length(hit.x-route.target.x,hit.z-route.target.z)
-                    dropHit, dropTime, dropMiss = hit,ticks*TICK,miss
+                    dropTime = ticks*TICK
+                    local destination = route.target
+                    if c.simulateShipTravel and moving then
+                        local seconds = dropTime+math.max(0,now-radarTarget.sampledAt)/1000
+                        projectedShip = {x=destination.x+shipMotion.vx*seconds,
+                            z=destination.z+shipMotion.vz*seconds}
+                        destination = projectedShip
+                    end
+                    local dx,dz = hit.x-destination.x,hit.z-destination.z
+                    local miss = length(dx,dz)
+                    local reference, prediction = destination, hit
+                    if c.simulateShipTravel then
+                        -- Compare successive misses in the moving ship's frame.
+                        reference, prediction = {x=0,z=0}, {x=dx,z=dz}
+                    end
+                    local nextMiss = nextSmallBombMiss(reference,prediction,now,previousPrediction,oldestPrediction)
+                    oldestPrediction, previousPrediction = previousPrediction, {x=prediction.x,z=prediction.z,at=now}
+                    local nearPullout = dropFloor and s.pos.y+s.vel.y*math.max(TICK,gap) <= dropFloor
+                    if radarTarget then
+                        nearPullout = projectedPulloutMargin(s.pos.y,s.vel.y,flatFloor+c.recoveryLoss,
+                            c.controlDelay,controlInterval) <= 0
+                    end
+                    local waitingForDiveTime = diveStartedAt and now-diveStartedAt < minimumDiveSeconds*1000
+                    dropHit, dropMiss = hit,miss
                     closestPrediction = math.min(closestPrediction or miss,miss)
                     if totalTicks % 5 == 0 then
                         print(("Small Bomb predicted X %.1f Z %.1f (%.1f blocks off)"):format(hit.x,hit.z,miss))
                     end
                     if releaseDone then dropDecision = "already released"
                     elseif miss > c.releaseTolerance then dropDecision = "outside impact tolerance"
-                    elseif math.abs(targetError) > c.trackTolerance then dropDecision = "track error"
+                    -- The radar impact estimate already includes lateral miss.
+                    -- Bearing error grows rapidly as the remaining range shrinks.
+                    elseif not radarTarget and math.abs(targetError) > c.trackTolerance then dropDecision = "track error"
                     elseif math.abs(s.roll) > c.bankTolerance then dropDecision = "bank limit"
                     elseif levelDrop and stable < c.stableTicks then dropDecision = "level approach not stable"
                     elseif levelDrop and (math.abs(s.pitch) > 5 or math.abs(s.vel.y) > 3) then
                         dropDecision = "aircraft not level"
-                    elseif not levelDrop and s.pitch > -c.divePitch*0.5 then dropDecision = "pitch not steep enough"
+                    elseif not radarTarget and not levelDrop and s.pitch > -c.divePitch*0.5 then dropDecision = "pitch not steep enough"
                     elseif not levelDrop and s.vel.y >= 0 then dropDecision = "not descending"
+                    elseif maximumReleaseY and s.pos.y > maximumReleaseY then
+                        dropDecision = "above maximum release height"
+                    elseif waitingForDiveTime and not nearPullout then
+                        dropDecision = "waiting for minimum dive time"
+                    elseif nextMiss and nextMiss < miss and not nearPullout then
+                        dropDecision = "waiting for closer prediction"
                     else
                         releaseDone, releaseTicks = true, c.pulseTicks
-                        redstone.setOutput(c.outputs.release,true)
-                        dropDecision = "release pulse sent"
-                        print(("DROP predicted X %.1f Y %.1f Z %.1f, %.2fs, miss %.1f")
-                            :format(hit.x,hit.y,hit.z,ticks*TICK,miss))
-                        if not levelDrop then recover(s,"Small Bomb release pulse sent",dropFloor) end
+                        if not c.dryRun then
+                            redstone.setOutput(c.outputs.release,true)
+                            if c.bombRecorder then
+                                local sent = os.epoch("utc")
+                                local ok,err = pcall(c.bombRecorder.release,s,
+                                    {x=route.target.x,y=impactHeight,z=route.target.z},predictSmallBomb,sent)
+                                if not ok then print("Bomb trace failed: "..tostring(err)) end
+                                if log then
+                                    log(totalTicks,"PREDICTION",("Release at %.0f ms, next miss %s, near pullout %s")
+                                        :format(sent,nextMiss and ("%.3f"):format(nextMiss) or "unavailable",tostring(nearPullout)))
+                                end
+                            end
+                        end
+                        dropDecision = nearPullout and (waitingForDiveTime or (nextMiss and nextMiss < miss))
+                            and "release pulse sent before pullout" or "release pulse sent"
+                        if c.dryRun then
+                            dropDecision = dropDecision:gsub("release pulse sent","dry-run release")
+                        end
+                        print(("%s predicted X %.1f Y %.1f Z %.1f, %.2fs, miss %.1f")
+                            :format(c.dryRun and "DRY RUN" or "DROP",hit.x,hit.y,hit.z,ticks*TICK,miss))
+                        if not levelDrop then
+                            recover(s,c.dryRun and "Small Bomb dry-run release" or "Small Bomb release pulse sent",dropFloor)
+                        end
                     end
+                else
+                    previousPrediction, oldestPrediction = nil, nil
                 end
+            else
+                previousPrediction, oldestPrediction = nil, nil
+                if checkSmallBomb then dropDecision = "radar target unavailable" end
             end
             local quietRoll, slip, approachRudder
             if phase == "RECOVER" then
@@ -745,16 +998,39 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     and s.vel.y >= 0 and math.abs(s.roll) <= c.bankTolerance and releaseTicks == 0 then
                     return "Recovery complete. Manual control."
                 end
-                if phaseTicks*TICK >= c.recoveryTimeout then return "Recovery timed out. Manual control." end
+                if s.speed < 1 and math.abs(s.vel.y) < 1 then
+                    stoppedSince = stoppedSince or now
+                    if now-stoppedSince >= RECOVERY_STOPPED_MS then
+                        return "Aircraft stopped moving during recovery. Manual control."
+                    end
+                else
+                    stoppedSince = nil
+                end
+                if now-phaseStartedAt >= c.recoveryTimeout*1000 then return "Recovery timed out. Manual control." end
+            elseif not targetAvailable and phase ~= "DIVE" then
+                approachRudder = 0
+                holdApproachTrack, turnState = false, {}
             elseif phase == "TURN" or phase == "ALIGN" or phase == "CRUISE" then
                 local clearanceAuthority = clamp((clearance-c.clearanceMargin)/c.turnFloorMargin,0,1)
                 local bankLimit = c.maxBank
+                if approachSteering and math.abs(targetError) > COURSE_REACQUIRE_ERROR then
+                    approachSteering, holdApproachTrack, turnState = false, false, {}
+                    if log then log(totalTicks,"STEERING","reacquiring course with bank-and-pull") end
+                end
                 if approachSteering then
-                    if s.speed >= 20 and math.abs(targetError) > 1 then
-                        bank = clamp(targetError*2,-12,12)*clearanceAuthority
-                        approachRudder = clamp(targetError*0.5,-4,4)*clearanceAuthority
+                    local reliableTrack = s.speed >= 20
+                    if reliableTrack and closingSpeed > 0 and targetDistance <= 200 and not moving then
+                        holdApproachTrack = sidewaysOffset <= 8 or (holdApproachTrack and sidewaysOffset < 10)
                     else
-                        approachRudder = 0
+                        holdApproachTrack = false
+                    end
+                    approachRudder = 0
+                    if moving and reliableTrack then
+                        bank = clamp(steeringError*3,-20,20)*clearanceAuthority
+                    elseif reliableTrack and not holdApproachTrack and math.abs(targetError) > 1 then
+                        local gain = radarTarget and c.dryRun and c.trial and 1.5 or 0.75
+                        bank = clamp(targetError*gain,-6,6)*clearanceAuthority
+                        approachRudder = clamp(targetError*0.25,-2,2)*clearanceAuthority
                     end
                 elseif link then
                     bankLimit = math.min(65,c.maxBank)
@@ -782,16 +1058,26 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     if smallBombDrop and s.pitch > 12 then pull = 0 end
                 end
             elseif phase == "DIVE" then
-                bank = clamp(signedAngle(desiredTrack-s.track)*0.5,-c.bankTolerance,c.bankTolerance)
+                if radarTarget then
+                    approachRudder = 0
+                    if moving then
+                        bank = clamp(steeringError*3,-7,7)
+                    elseif math.abs(targetError) > 1 then
+                        bank = clamp(targetError*0.75,-8,8)
+                        approachRudder = clamp(targetError*0.4,-4,4)
+                    end
+                else
+                    bank = clamp(signedAngle(desiredTrack-s.track)*0.5,-c.bankTolerance,c.bankTolerance)
+                end
             else
                 bank = clamp(signedAngle(desiredTrack-s.yaw)*0.5,-8,8)
             end
             if phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= c.cruiseSpeed then
                 throttle = 0
             end
-            local rudder
+            local rudder, sentThrottle, lastSend
             if link then
-                rudder = link.update(now,throttle,slip,approachRudder)
+                rudder, sentThrottle, lastSend = link.update(now,throttle,slip,approachRudder)
             end
             local localThrottle
             if not link then localThrottle = throttle end
@@ -807,9 +1093,10 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             if log then
                 log(totalTicks,samplePhase,dropDecision,{s=s,distance=targetDistance,error=targetError,floor=dropFloor,
-                    hit=dropHit,flightTime=dropTime,miss=dropMiss,stable=entryStable or stable,clearance=clearance,gap=gap,
+                    hit=dropHit,flightTime=dropTime,projectedShip=projectedShip,miss=dropMiss,stable=entryStable or stable,clearance=clearance,gap=gap,
                     bank=bank,pitch=desiredPitch,left=left,right=right,up=up,down=down,rudder=rudder,
-                    throttle=math.floor(clamp(throttle,0,15)+0.5)})
+                     throttle=math.floor(clamp(throttle,0,15)+0.5),now=now,radar=radarSnapshot,
+                     sentThrottle=sentThrottle,lastSend=lastSend})
             end
             if dropDecision == "pitch not responding to full down elevator" then
                 return "Full down elevator did not lower the nose. Manual control."
@@ -932,12 +1219,45 @@ local function recordFlight(c, duration)
     print("Saved " .. name)
 end
 
-local function main(mode, side)
-    mode = mode or "climb"
+local function configureSteepDive(c, radar)
+    c.smallBombLevelDrop = false
+    c.smallBombRecoveryHeight = c.approachHeight
+    c.approachHeight, c.diveEntryDistance, c.divePitch = 142, 195, 35
+    c.recoveryLoss, c.smallBombMinimumDiveSeconds, c.smallBombMaximumReleaseHeight = 30, 2.5, 100
+    if radar then
+        c.climbPitch = RADAR_MAX_CLIMB_PITCH
+        c.recoveryLoss, c.smallBombMinimumDiveSeconds, c.smallBombMaximumReleaseHeight = 25, 0, nil
+    end
+end
+
+local function main(mode, side, dropProfile, diveStyle, extra)
+    local trial = mode == "trial"
+    if trial then
+        assert((side == nil or type(side) == "string" and side:match("^%d+$")) and dropProfile == nil,
+            "Usage: autoPilotF6F trial [ship-id]")
+        mode,side = side or "dry-run",side and "dry-run" or nil
+    end
+    local radarShipId, dryRun
+    if type(mode) == "string" and mode:match("^%d+$") then
+        assert((side == nil or side == "dry-run") and dropProfile == nil, "Usage: autoPilotF6F <ship-id> [dry-run]")
+        radarShipId = decimalShipId(mode)
+        dryRun = side == "dry-run"
+    elseif mode == "dry-run" then
+        assert(side == nil,"Usage: autoPilotF6F dry-run")
+        dryRun = true
+    end
+    if mode == nil or radarShipId or dryRun then
+        mode, side, dropProfile, diveStyle = "mission", "drop", "dive", "steep"
+    end
     assert(mode == "climb" or mode == "turn" or mode == "record" or mode == "mission" or mode == "survey" or mode == "inspect" or mode == "clearcache",
-        "Usage: autoPilotF6F [climb|turn left|turn right|record seconds|mission [drop]|survey|inspect|clearcache]")
+        "Usage: autoPilotF6F [dry-run|<ship-id> [dry-run]|climb|turn left|turn right|record seconds|mission [drop [dive [steep]]]|survey|inspect|clearcache]\n"
+        .. "With no arguments, runs mission drop dive steep.")
     local smallBombDrop = mode == "mission" and side == "drop"
-    if mode == "mission" then assert(side == nil or smallBombDrop,"Usage: autoPilotF6F mission [drop]") end
+    local steepDive = smallBombDrop and dropProfile == "dive" and diveStyle == "steep"
+    if mode == "mission" then
+        assert((side == nil or smallBombDrop) and (dropProfile == nil or (smallBombDrop and dropProfile == "dive"))
+            and (diveStyle == nil or steepDive) and extra == nil,"Usage: autoPilotF6F mission [drop [dive [steep]]]")
+    end
     if mode == "clearcache" then
         if fs.exists(CACHE_ROOT) then fs.delete(CACHE_ROOT) end
         print("F6F terrain cache cleared")
@@ -946,6 +1266,12 @@ local function main(mode, side)
     assert(ship,"Run on the onboard F6F computer with CC:VS")
     local path = fs.combine(fs.getDir(shell.getRunningProgram()),"autoPilotF6F.config.lua")
     local c = assert(loadfile(path))()
+    if dryRun then
+        c.dryRun, c.releaseEnabled = true, false
+        c.trial = trial
+    end
+    if dropProfile == "dive" and smallBombDrop then c.smallBombLevelDrop = false end
+    if steepDive then configureSteepDive(c,radarShipId) end
     if mode == "climb" then return climbFromAir(c) end
     if mode == "turn" then return testTurn(c,side) end
     if mode == "record" then return recordFlight(c,side) end
@@ -967,14 +1293,44 @@ local function main(mode, side)
         assert(type(c.rack.block) == "string" and c.rack.block:match("^[%w_.-]+:[%w_./-]+$"),
             "Set rack.block to the Warium bomb block registry ID")
     end
+    local radar, radarTarget
+    if radarShipId then
+        c.simulateShipTravel = true
+        assert(decimalShipId(ship.getId()) ~= radarShipId, "Cannot track the F6F's own ship ID")
+        radar = assert(peripheral.find("sp_radar"), "No SomePeripherals radar attached")
+        radarTarget = {id=radarShipId}
+        local problem = scanRadarTarget(radar,radarTarget)
+        assert(not problem, "Ship " .. radarShipId .. ": " .. tostring(problem))
+        assert(os.epoch("utc")-radarTarget.sampledAt < RADAR_FIX_MAX_AGE_MS, "Initial radar fix expired")
+    end
     if mode ~= "survey" then clearOutputs(c) end
-    local link, log, closeLog
+    local link, log, closeLog, logStart
     local ok, message = pcall(function()
         if smallBombDrop then
-            log, closeLog = openDropLog()
+            log, closeLog, logStart = openDropLog(dryRun)
+            if dryRun then
+                assert(log,"Dry run requires a writable flight log")
+                log(0,"START",(radarTarget and "Radar" or "Fixed-coordinate") .. " dry run. Release output disabled.")
+                if trial then log(0,"START","Trial controller: radar_pd") end
+            end
             if log then
-                log(0,"START",("Target X %.1f Z %.1f, impact surface Y %.0f, tolerance %.1f blocks")
-                    :format(c.targetX+0.5,c.targetZ+0.5,c.targetY+1,c.releaseTolerance))
+                local target = radarTarget and radarTarget.position or {x=c.targetX+0.5,y=c.targetY+1,z=c.targetZ+0.5}
+                log(0,"START",("%s drop, target X %.1f Z %.1f, impact surface Y %.0f, tolerance %.1f blocks")
+                    :format(steepDive and "Steep dive" or (c.smallBombLevelDrop and "Level" or "Dive"),
+                        target.x,target.z,target.y,c.releaseTolerance))
+                if radarTarget then
+                    log(0,"START","Radar ship travel prediction enabled")
+                    log(0,"RADAR",("Ship %s acquired X %.3f Y %.3f Z %.3f, climb cap %d degrees, configured surface Y %.3f")
+                        :format(radarTarget.id,target.x,target.y,target.z,c.climbPitch,c.targetY+1))
+                end
+                if steepDive then
+                    local pitch = radarTarget and ("LOS plus %d degrees, limited to level"):format(RADAR_DIVE_OFFSET)
+                        or ("-%d"):format(c.divePitch)
+                    local releaseHeight = c.smallBombMaximumReleaseHeight and tostring(c.smallBombMaximumReleaseHeight) or "none"
+                    log(0,"START",("Approach height %d, dive entry %d, pitch %s, minimum dive %.1fs, recovery height %d, max release height above surface %s, pullout allowance %d")
+                        :format(c.approachHeight,c.diveEntryDistance,pitch,c.smallBombMinimumDiveSeconds,
+                            c.smallBombRecoveryHeight,releaseHeight,c.recoveryLoss))
+                end
             end
         end
         local start = telemetry(c)
@@ -1044,13 +1400,45 @@ local function main(mode, side)
         print("Press A to abort and recover. Ctrl+T returns manual control immediately.")
         print(groundStart and "TAKEOFF" or "CLIMB")
         if smallBombDrop then
-            print(("Small Bomb test: %s output, flat impact surface Y %.0f"):format(c.outputs.release,c.targetY+1))
+            if radarTarget then
+                print(("Small Bomb test: %s output, tracking ship %s"):format(c.outputs.release,radarTarget.id))
+            else
+                print(("Small Bomb test: %s output, flat impact surface Y %.0f"):format(c.outputs.release,c.targetY+1))
+            end
         end
         if c.remoteComputer ~= nil then
             link = remoteLink(c.remoteComputer)
             print("Remote throttle and rudder on ROM " .. c.remoteComputer)
         end
         local message
+        if smallBombDrop and not dryRun and logStart and peripheral and parallel then
+            local file = ("f6f_bomb_%d.csv"):format(logStart)
+            local ready,recorder,problem = pcall(function()
+                local sensor = radar or peripheral.find("sp_radar")
+                if not sensor or not sensor.scanForEntities then return nil,"entity radar unavailable" end
+                local module = fs.combine(fs.getDir(shell.getRunningProgram()),"f6fBombTelemetry.lua")
+                return assert(loadfile(module))().open(file,sensor)
+            end)
+            if ready and recorder then
+                c.bombRecorder = recorder
+                print("Bomb trace: "..file)
+            else
+                print("Bomb trace off: "..tostring(problem or recorder))
+            end
+        end
+        local function bombWorker()
+            while true do
+                sleep(TICK)
+                if c.sampleBombs then
+                    local ok,active,problem = pcall(c.bombRecorder.scan)
+                    if not ok or not active then
+                        if not ok or problem then print("Bomb scan stopped: "..tostring(problem or active)) end
+                        -- Only the flight coroutine may finish waitForAny.
+                        while true do sleep(1) end
+                    end
+                end
+            end
+        end
         local function scanner()
             while true do
                 local ok,err=pcall(function()
@@ -1076,7 +1464,30 @@ local function main(mode, side)
         end
         local ok,err=pcall(function()
             if flat then
-                message=runFlight(c,route,map,rack,altitude,survey,groundStart,link,smallBombDrop,log)
+                local workers = {function()
+                    message=runFlight(c,route,map,rack,altitude,survey,groundStart,link,smallBombDrop,log,radarTarget)
+                end}
+                local function updateTarget()
+                    while true do
+                        sleep(RADAR_SCAN_INTERVAL)
+                        local wasAvailable = radarTarget.available
+                        local problem = scanRadarTarget(radar,radarTarget)
+                        if log then
+                            if not problem then
+                                local pos = radarTarget.position
+                                local format = c.bombRecorder and "Ship %s %s X %.9f Y %.17f Z %.9f"
+                                    or "Ship %s %s X %.3f Y %.3f Z %.3f"
+                                log(nil,"RADAR",format:format(radarTarget.id,
+                                    wasAvailable and "sample" or "reacquired",pos.x,pos.y,pos.z))
+                            elseif wasAvailable then
+                                log(nil,"RADAR",("Ship %s lost: %s"):format(radarTarget.id,problem))
+                            end
+                        end
+                    end
+                end
+                if radarTarget then workers[#workers+1] = updateTarget end
+                if c.bombRecorder then workers[#workers+1] = bombWorker end
+                if #workers == 1 then workers[1]() else parallel.waitForAny((table.unpack or unpack)(workers)) end
             else
                 parallel.waitForAny(function() message=runFlight(c,route,map,rack,altitude,survey,groundStart,link) end,scanner)
             end
@@ -1090,9 +1501,22 @@ local function main(mode, side)
     end)
     if mode ~= "survey" then clearOutputs(c) end
     if link then link.close() end
-    if log then log(nil,ok and "END" or "ERROR",message) end
+    local logged, logError = true, nil
+    if log then logged, logError = pcall(log,nil,ok and "END" or "ERROR",message) end
     if closeLog then closeLog() end
+    if c.bombRecorder then
+        if ok and message == "Recovery complete. Manual control." and c.bombRecorder.pending() then
+            print("Manual control. Finishing bomb trace.")
+            local success,why = pcall(function()
+                while c.bombRecorder.pending() and c.bombRecorder.scan() do sleep(TICK) end
+            end)
+            if not success then print("Bomb scan stopped: "..tostring(why)) end
+        end
+        local closed,why = c.bombRecorder.close()
+        if not closed then print("Bomb trace close failed: "..tostring(why)) end
+    end
     if not ok then error(message,0) end
+    if not logged then error(logError,0) end
     print(message)
 end
 

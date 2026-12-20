@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>F6F flight replay</title>
+<style>
+body{margin:0;background:#101820;color:#e7edf2;font:15px "Segoe UI",sans-serif}
+main{max-width:1400px;margin:auto;padding:24px}h1{font-size:25px;margin:0 0 8px}
+p{color:#b5c1cb;line-height:1.5}.controls{display:flex;align-items:center;gap:14px;margin:20px 0}
+button,select{background:#253341;color:inherit;border:1px solid #526475;padding:8px 14px;border-radius:5px}
+input{flex:1;min-width:80px}section{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+article{background:#17232e;border:1px solid #344758;border-radius:8px;padding:16px;min-width:0}
+h2{font-size:17px;margin:0 0 8px}canvas{width:100%;height:390px;display:block}
+#legend{display:flex;gap:20px;flex-wrap:wrap}#state{white-space:pre-wrap;line-height:1.7;font-variant-numeric:tabular-nums}
+@media(max-width:850px){section{grid-template-columns:1fr}main{padding:14px}}
+</style>
+<main>
+<h1>F6F flight replay</h1>
+<p id="source"></p>
+<p id="description"></p>
+<div class="controls">
+<button id="play">Play</button><input id="time" aria-label="Replay time" type="range" min="0" step=".01" value="0">
+<select id="speed" aria-label="Playback speed"><option value="1">1×</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option></select>
+<select id="view" aria-label="View framing"><option value="auto">Auto dive zoom</option><option value="full">Full flight</option></select>
+<output id="clock"></output>
+</div>
+<p id="legend"></p>
+<section>
+<article><h2>Elevation–distance</h2><canvas id="elevation" aria-label="Altitude against distance traveled"></canvas></article>
+<article><h2>Plan view</h2><canvas id="plan" aria-label="Flight path in world X and Z"></canvas></article>
+</section>
+<p id="state"></p>
+</main>
+<script id="flight" type="application/json">__FLIGHT_DATA__</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("flight").textContent);
+const colors = ["#8b9cab","#b99bff"];
+const bombColors = ["#e9a83a","#fff0a1"];
+const slider = document.getElementById("time");
+const button = document.getElementById("play");
+const end = Math.max(...data.series.flatMap(s => [s.samples.at(-1)?.[0] || 0,s.bomb?.at(-1)?.[0] || 0,s.ship?.at(-1)?.[0] || 0]));
+slider.max = end;
+document.getElementById("source").textContent = data.name;
+document.getElementById("description").textContent = data.calibration
+  ? "Same-flight calibration. The aircraft model was fitted using this recording. Independent flight validation remains pending."
+  : data.series.length > 1
+  ? "The aircraft model predicts the plane’s motion from the same starting state. The recorded Minecraft flight provides a reference."
+  : "The charts show the plane’s recorded motion in Minecraft.";
+for (const [i,series] of data.series.entries()) {
+  const item = document.createElement("span");
+  item.textContent = series.label + (series.outOfEnvelope ? " · " +
+    Math.round(100*series.outOfEnvelope/series.airborneSamples) + "% outside fitted range" : "");
+  item.style.color = colors[i];
+  document.getElementById("legend").append(item);
+}
+function sampleAt(series,time) {
+  let low = 0, high = series.samples.length-1;
+  while (low < high) {
+    const mid = Math.ceil((low+high)/2);
+    if (series.samples[mid][0] <= time) low = mid;
+    else high = mid-1;
+  }
+  return series.samples[low];
+}
+function bounds(values) {
+  let low = Math.min(...values), high = Math.max(...values);
+  const pad = Math.max(10,(high-low)*.08);
+  return [low-pad,high+pad];
+}
+const samples = data.series.flatMap(s => s.samples);
+const allPoints = [...samples,...data.series.flatMap(s=>s.bomb || [])];
+function aircraft(ctx,x,y,angle,color) {
+  ctx.save();ctx.translate(x,y);ctx.rotate(angle);
+  ctx.fillStyle=color;ctx.strokeStyle="#101820";ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(13,0);ctx.lineTo(-8,-4);ctx.lineTo(-5,0);ctx.lineTo(-8,4);ctx.closePath();ctx.fill();ctx.stroke();
+  ctx.strokeStyle=color;ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(0,-10);ctx.lineTo(0,10);ctx.stroke();ctx.restore();
+}
+function draw(canvas,time,plan) {
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width*ratio);
+  canvas.height = Math.round(height*ratio);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(ratio,ratio);
+  const left=65, top=20, w=width-left-18, h=height-top-48;
+  const diveTimes=data.series.map(s=>s.samples[s.markers?.dive]?.[0]).filter(Number.isFinite);
+  const zoom=document.getElementById("view").value==="auto" && diveTimes.length && time>=Math.min(...diveTimes)-2;
+  const points=zoom ? data.series.flatMap(s=>[...s.samples.filter(p=>p[0]>=s.samples[s.markers?.dive]?.[0]-2),...(s.bomb || [])]) : [...allPoints];
+  if(plan) points.push(...data.series.flatMap(s=>s.ship || []));
+  let xr=bounds([...points.map(s=>s[plan?1:4]),...(plan?[data.target[0]]:[])]);
+  let yr=bounds([...points.map(s=>s[plan?3:2]),data.target[plan?2:1]]);
+  if (plan) {
+    const scale = Math.max((xr[1]-xr[0])/w,(yr[1]-yr[0])/h);
+    const cx=(xr[0]+xr[1])/2, cy=(yr[0]+yr[1])/2;
+    xr=[cx-scale*w/2,cx+scale*w/2];
+    yr=[cy-scale*h/2,cy+scale*h/2];
+  }
+  const px = x => left+(x-xr[0])/(xr[1]-xr[0])*w;
+  const py = y => plan ? top+(y-yr[0])/(yr[1]-yr[0])*h : top+h-(y-yr[0])/(yr[1]-yr[0])*h;
+  ctx.font="12px Segoe UI";
+  ctx.lineWidth=1;
+  for(let i=0;i<=4;i++) {
+    const x=xr[0]+i*(xr[1]-xr[0])/4, y=yr[0]+i*(yr[1]-yr[0])/4;
+    ctx.strokeStyle="#344758";
+    ctx.beginPath();ctx.moveTo(px(x),top);ctx.lineTo(px(x),top+h);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(left,py(y));ctx.lineTo(left+w,py(y));ctx.stroke();
+    ctx.fillStyle="#b5c1cb";ctx.textAlign="center";ctx.fillText(x.toFixed(0),px(x),top+h+18);
+    ctx.textAlign="right";ctx.fillText(y.toFixed(0),left-8,py(y)+4);
+  }
+  ctx.textAlign="center";ctx.fillText(plan?"World X (blocks)":"Distance traveled (blocks)",left+w/2,height-5);
+  ctx.save();ctx.translate(15,top+h/2);ctx.rotate(-Math.PI/2);ctx.fillText(plan?"World Z (north at top)":"World Y (blocks)",0,0);ctx.restore();
+  ctx.strokeStyle="#ef7990";ctx.fillStyle="#ef7990";ctx.setLineDash([6,5]);
+  ctx.beginPath();
+  if(plan) {
+    const ship=data.series.find(s=>s.ship?.length)?.ship;
+    const center=ship ? sampleAt({samples:ship},time).slice(1) : data.target;
+    ctx.arc(px(center[0]),py(center[2]),data.tolerance/(xr[1]-xr[0])*w,0,Math.PI*2);
+    ctx.stroke();
+    if(!ship) ctx.fillText("Target",px(center[0]),py(center[2])-10);
+  } else {
+    ctx.moveTo(left,py(data.target[1]));ctx.lineTo(left+w,py(data.target[1]));ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  for(const [index,series] of data.series.entries()) {
+    const points=series.samples, current=sampleAt(series,time);
+    const x=s=>px(s[plan?1:4]), y=s=>py(s[plan?3:2]);
+    ctx.strokeStyle=colors[index];ctx.globalAlpha=.2;ctx.beginPath();
+    for(const [i,s] of points.entries()) i?ctx.lineTo(x(s),y(s)):ctx.moveTo(x(s),y(s));
+    ctx.stroke();ctx.globalAlpha=1;ctx.lineWidth=2;ctx.beginPath();
+    for(const [i,s] of points.entries()) {
+      if(s[0]>time) break;
+      i?ctx.lineTo(x(s),y(s)):ctx.moveTo(x(s),y(s));
+    }
+    ctx.stroke();
+    const orientation=plan ? (current[10]??current[6])+90 : -(current[9]||0);
+    aircraft(ctx,x(current),y(current),orientation*Math.PI/180,colors[index]);
+    for(const [name,label] of [["dive","D"],["release","R"],["lowest","L"]]) {
+      const p=points[series.markers?.[name]];
+      if(p && p[0]<=time) {
+        ctx.fillStyle=colors[index];ctx.fillRect(x(p)-3,y(p)-3,6,6);
+        ctx.textAlign="left";ctx.fillText(label,x(p)+7,y(p)-8-index*14);
+      }
+    }
+    const bomb=series.bomb || [];
+    if(bomb.length && time>=bomb[0][0]) {
+      ctx.strokeStyle=bombColors[index%bombColors.length];ctx.setLineDash([4,3]);ctx.beginPath();
+      for(const [i,p] of bomb.entries()) i?ctx.lineTo(x(p),y(p)):ctx.moveTo(x(p),y(p));
+      ctx.globalAlpha=.35;ctx.stroke();ctx.globalAlpha=1;ctx.setLineDash([]);ctx.beginPath();
+      for(const [i,p] of bomb.entries()) {
+        if(p[0]>time) break;
+        i?ctx.lineTo(x(p),y(p)):ctx.moveTo(x(p),y(p));
+      }
+      ctx.stroke();
+      const p=sampleAt({samples:bomb},time);
+      ctx.fillStyle=bombColors[index%bombColors.length];ctx.beginPath();ctx.arc(x(p),y(p),4,0,Math.PI*2);ctx.fill();
+    }
+    const ship=series.ship || [];
+    if(plan && ship.length) {
+      const shipX=p=>px(p[1]), shipY=p=>py(p[3]);
+      const release=points[series.markers.release];
+      const forecast=release && time>=release[0] ? release : current;
+      if(forecast[13]!=null && (!bomb.length || time<=bomb.at(-1)[0])) {
+        const fx=px(forecast[13]), fy=py(forecast[14]);
+        ctx.strokeStyle="#ffcf73";ctx.fillStyle="#ffcf73";ctx.lineWidth=2;
+        ctx.strokeRect(fx-5,fy-5,10,10);
+        ctx.textAlign="center";ctx.fillText("Ship at arrival",fx,fy+21);
+      }
+      ctx.strokeStyle="#54d6c7";ctx.globalAlpha=.28;ctx.beginPath();
+      for(const [i,p] of ship.entries()) i?ctx.lineTo(shipX(p),shipY(p)):ctx.moveTo(shipX(p),shipY(p));
+      ctx.stroke();ctx.globalAlpha=1;ctx.lineWidth=2;ctx.beginPath();
+      for(const [i,p] of ship.entries()) {
+        if(p[0]>time) break;
+        i?ctx.lineTo(shipX(p),shipY(p)):ctx.moveTo(shipX(p),shipY(p));
+      }
+      ctx.stroke();
+      if(time>=ship[0][0]) {
+        const p=sampleAt({samples:ship},time);
+        ctx.fillStyle="#54d6c7";ctx.strokeStyle="#101820";ctx.lineWidth=1;
+        ctx.beginPath();ctx.arc(shipX(p),shipY(p),6,0,Math.PI*2);ctx.fill();ctx.stroke();
+        ctx.fillStyle="#54d6c7";ctx.textAlign="left";ctx.fillText("Ship",shipX(p)+9,shipY(p)-8);
+      }
+    }
+    ctx.lineWidth=1;
+  }
+}
+let playing=false, previous=0;
+function render() {
+  const time=Number(slider.value);
+  document.getElementById("clock").textContent=time.toFixed(2)+" / "+end.toFixed(2)+" s";
+  draw(document.getElementById("elevation"),time,false);
+  draw(document.getElementById("plan"),time,true);
+  document.getElementById("state").textContent=data.series.map(series=>{
+    const s=sampleAt(series,time);
+    const done=time>series.samples.at(-1)[0];
+    const bomb=series.bomb || [];
+    const impact=bomb.length && time>=bomb.at(-1)[0] ? " · "+(series.ship ? "Radar prediction" : "Impact")+" miss "+Number(series.miss).toFixed(1)+" blocks" : "";
+    const release=series.samples[series.markers.release];
+    const dropped=release && time>=release[0];
+    const flight=(dropped ? release : s)[12];
+    const duration=flight==null ? "" : " · Bomb flight "+flight.toFixed(2)+" s";
+    const remaining=dropped && flight!=null ? " · "+Math.max(0,release[0]+flight-time).toFixed(2)+" s remaining" : "";
+    return series.label+" · "+s[7]+" · "+s[5].toFixed(1)+" blocks/s · Y "+s[2].toFixed(1)+duration+remaining+impact+" · "+(done?series.result:s[8]);
+  }).join("\n");
+}
+button.onclick=()=>{
+  if(Number(slider.value)>=end) slider.value=0;
+  playing=!playing;button.textContent=playing?"Pause":"Play";previous=performance.now();
+};
+slider.oninput=render;
+document.getElementById("view").onchange=render;
+window.addEventListener("resize",render);
+function frame(now) {
+  if(playing) {
+    slider.value=Math.min(end,Number(slider.value)+(now-previous)/1000*Number(document.getElementById("speed").value));
+    if(Number(slider.value)>=end){playing=false;button.textContent="Play";}
+    render();
+  }
+  previous=now;requestAnimationFrame(frame);
+}
+render();requestAnimationFrame(frame);
+</script>
+</html>
