@@ -12,18 +12,18 @@ Minecraft teams at the top of `f6fDispatch.lua`. Keep
 one dispatcher running per world. Use a persistent computer because the
 dispatcher writes `/f6f-dispatch.state` and its backup.
 
-For the first test, stage the F6F in clear air. Hold the ship static and start
-both ROMs manually. Find the ship ID from `ship.getId()` or the VS ship list.
-Without ground radar, use ROM release `f6f-v0.1.2` or later for position reports.
+For the first test, stage the F6F on a clear runway facing down it, or start
+while it is already flying. Start both ROMs and find the ship ID from
+`ship.getId()` or the VS ship list. Use ROM release `f6f-v0.1.3` or later.
 
 ```text
 f6f/f6fDispatch existing <ship-id>
 ```
 
-This mode skips VMod and uses the aircraft’s current airspace. The dispatcher
-sets heading and forward velocity when both ROMs are ready. The existing
-aircraft must have the same flight and tail wiring as the schematic. An F6F
-parked on the ground fails the airspace clearance check.
+This mode starts from the aircraft’s current position, heading and velocity.
+The autopilot uses its runway takeoff for a stationary ground start and
+enters CLIMB for an airborne start. Use the same flight and tail wiring
+as the schematic.
 
 Right-click the **F6F Spotter** spyglass while looking at a loaded world block.
 Click **Confirm** to fly to the displayed point. The dispatcher and the

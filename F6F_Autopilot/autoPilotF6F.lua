@@ -820,6 +820,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 throttle = 15
                 if s.speed >= c.rotationSpeed then
                     enter("CLIMB")
+                    if c.onAirborne then c.onAirborne() end
                     desiredPitch = smallBombDrop and math.min(c.rotationPitch,dropClimbPitch) or c.rotationPitch
                 end
             elseif phase == "CLIMB" then
@@ -1544,12 +1545,11 @@ local function main(mode, side, dropProfile, diveStyle, extra)
             production.awaitLaunch()
         end
         local current = telemetry(c)
-        if production then
+        if production and not production.existing then
             assert(current.speed >= c.minTurnSpeed and current.speed <= c.maxDiveSpeed and
                 math.abs(signedAngle(current.track-production.heading)) <= c.trackTolerance and
                 math.abs(signedAngle(current.yaw-production.heading)) <= c.trackTolerance,
                 "Airborne heading or speed is outside the launch envelope")
-            production.onAirborne()
         end
         route = routeFor(c,current.pos,current.track)
         local groundStart
@@ -1574,6 +1574,14 @@ local function main(mode, side, dropProfile, diveStyle, extra)
                 "Aircraft moving too low over terrain for an airborne start")
         end
         if groundStart then print("Ground start: verify runway ahead is clear.") end
+        if production then
+            if groundStart then
+                c.onAirborne = production.onAirborne
+                production.onTakeoff()
+            else
+                production.onAirborne()
+            end
+        end
         route=routeFor(c,current.pos,current.track)
         print("Press A to abort and recover. Ctrl+T returns manual control immediately.")
         print(groundStart and "TAKEOFF" or "CLIMB")

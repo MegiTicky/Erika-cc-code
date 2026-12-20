@@ -115,6 +115,7 @@ local function runDispatcher(mode)
     env.commands = {
         getBlockPosition=function() return 0,10,0 end,
         getBlockInfos=function()
+            assert(mode ~= "existing","Existing mode checked the VMod spawn volume")
             local blocks={}
             for i=1,2560 do blocks[i]={name="minecraft:air"} end
             return blocks
@@ -145,7 +146,11 @@ local function runDispatcher(mode)
                 end
                 return false -- VMod return value is not a placement acknowledgement.
             end
-            if command:match("^vs teleport") then teleported=true; return true end
+            if command:match("^vs teleport") then
+                assert(mode ~= "existing","Existing mode teleported the aircraft")
+                teleported=true
+                return true
+            end
             local field,value=command:match("^data modify storage f6f:coordinate_service ([%w_.]+) set value '(.+)'$")
             if field then
                 storage[field]=value
@@ -154,14 +159,14 @@ local function runDispatcher(mode)
                     local status="ships.s"..selected..".status"
                     if value:find("|prepare|",1,true) then storage[status]=request.."|ready|"..time end
                     if value:find("|launch|",1,true) then
-                        assert(teleported)
+                        assert(teleported == (mode ~= "existing"))
                         storage[status]=request.."|recovered|1|152|3"
                     end
                 end
                 return true
             end
             field=command:match("^data get storage f6f:coordinate_service ([%w_.]+)$")
-            if field=="ships.s101.position" then return true,{"value: '"..time.."|0|150|-120'"} end
+            if field=="ships.s101.position" then return true,{"value: '"..time.."|0|14|-120'"} end
             if field then return storage[field] ~= nil,{"value: '"..(storage[field] or "").."'"} end
             field=command:match("^data remove storage f6f:coordinate_service ([%w_.]+)$")
             if field then storage[field]=nil; return true end
@@ -190,7 +195,8 @@ local function runDispatcher(mode)
         :gsub("pasteYawOffset = nil","pasteYawOffset = 0",1)
         :gsub("validatedSchematic = false","validatedSchematic = true",1)
     setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)(mode,selected)
-    assert(announced and teleported and ((mode=="existing") ~= placed) and not next(tickets) and removed>0,
+    assert(announced and teleported == (mode ~= "existing") and ((mode=="existing") ~= placed)
+        and not next(tickets) and removed>0,
         ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
             tostring(mode),tostring(placed),tostring(teleported),tostring(announced),removed))
 end

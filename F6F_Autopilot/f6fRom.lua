@@ -159,7 +159,7 @@ local function runMain()
                     local outcome
                     local ok,result = pcall(function()
                         assert(loadfile(fs.combine(root,"autoPilotF6F.lua")))({
-                            coordinate=request.coordinate, heading=request.heading, link=link,
+                            coordinate=request.coordinate, heading=request.heading, link=link, existing=request.existing,
                             awaitLaunch=function()
                                 repeat
                                     assert(healthy(),"Tail pairing lost before launch")
@@ -169,6 +169,10 @@ local function runMain()
                                     if current.phase == "launch" then return end
                                     sleep(0.1)
                                 until false
+                            end,
+                            onTakeoff=function()
+                                flying = true
+                                service.set(owned..".status",request.id,"takeoff")
                             end,
                             onAirborne=function()
                                 flying = true

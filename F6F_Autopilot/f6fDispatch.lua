@@ -170,11 +170,10 @@ local function prepare()
             return
         end
         local x,y,z = math.floor(pos.x),math.floor(pos.y),math.floor(pos.z)
-        assert(inArea(x,z,64) and service.number(y,-40,295),"Existing F6F is outside the launch area")
+        assert(inArea(x,z,64),"Existing F6F is outside the launch area")
         local dx,dz = job.target.x-x,job.target.z-z
         assert(dx ~= 0 or dz ~= 0,"Choose a coordinate horizontally offset from the F6F")
         leaseAround(x,z)
-        assert(spawnClear(x,y,z),"Existing F6F needs a clear airborne start")
         job.spawn, job.ship, job.heading = {x=x,y=y,z=z},job.existing,service.heading(dx,dz)
         setPhase("booting")
         assign("prepare")
@@ -229,9 +228,11 @@ local function launch(status)
     setPhase("launching")
     local selector = "@v[id="..job.ship..",limit=1]"
     assert(run("vs set-static "..selector.." false"),"Could not release static hold")
-    assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
-        selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
-        math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
+    if not job.existing then
+        assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
+            selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
+            math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
+    end
     assign("launch")
     setPhase("in_flight")
 end
@@ -261,7 +262,9 @@ local function worker()
     end
     if job.phase == "booting" then
         -- VMod can unfreeze after placement, so reassert the hold during boot.
-        assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
+        if not job.existing then
+            assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
+        end
         local pending = service.get("ships.s"..job.ship..".assignment")
         if not pending or pending[2] ~= job.id then assign("prepare") end
         return launch(status)
@@ -278,7 +281,10 @@ local function worker()
             save()
         end
     end
-    if status and status[2] == "airborne" and job.phase ~= "airborne" then
+    if status and status[2] == "takeoff" and job.phase == "in_flight" then
+        setPhase("takeoff")
+        tell(job.player,{text="F6F starting runway takeoff.",color="green"})
+    elseif status and status[2] == "airborne" and job.phase ~= "airborne" then
         setPhase("airborne")
         tell(job.player,{text="F6F airborne.",color="green"})
     end

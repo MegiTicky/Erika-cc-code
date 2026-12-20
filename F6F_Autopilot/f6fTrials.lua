@@ -263,6 +263,23 @@ function trials.coordinate(controller,simulate,describe)
     assert(math.abs(report.rows[1].data.distance-config.spawnRadius) < 0.01,"Wrong coordinate range")
     assert(summary.dive and report.result == "Recovery complete. Manual control.","Coordinate mission did not dive and recover")
     assert(report.virtualPulses == 0,"Coordinate run sent a release pulse")
+    base.groundStart = true
+    local airborneScript = base.script
+    base.script = function(row,previous)
+        if not previous or previous.data.commandPhase == "TAKEOFF" then
+            row.y, row.z = point.y+5,point.z-config.spawnRadius+math.max(0,row.tick-1)
+            row.speed = math.min(30,(row.tick-1)*5)
+            row.vz = row.speed
+            return row
+        end
+        return airborneScript(row,previous)
+    end
+    local ground = simulate(base,controller)
+    assert(ground.events[1].phase == "TAKEOFF" and ground.rows[1].data.throttle == 15,
+        "Ground coordinate mission did not start its takeoff roll")
+    local groundSummary = describe("Runway fixed-coordinate start",ground)
+    assert(groundSummary.dive and ground.result == "Recovery complete. Manual control." and ground.virtualPulses == 0,
+        "Ground coordinate mission did not recover with release disabled")
     print("Deterministic fixed-coordinate flight passed.")
 end
 
