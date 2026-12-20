@@ -7,6 +7,13 @@ local id = assert(ship and service.id(ship.getId()), "CC:VS ship ID unavailable"
 local modem = assert(peripheral.wrap("right"), "Right modem unavailable")
 local session = service.token()
 local channel = service.channel
+local lastStatus
+local function status(text)
+    if text ~= lastStatus then
+        print(text)
+        lastStatus = text
+    end
+end
 local function send(kind, fields)
     fields.kind, fields.ship, fields.release = kind, id, release
     modem.transmit(channel, channel, fields)
@@ -30,8 +37,10 @@ local function runTail()
         return flap(0)
     end
     local ok, problem = pcall(function()
-        neutral()
+        local flapReady = neutral()
         modem.open(channel)
+        print(("F6F tail started (%s), ship %s."):format(release,id))
+        status(flapReady and "Waiting for onboard main..." or "Waiting for rudder peripheral...")
         local timer = os.startTimer(0.1)
         while true do
             local event,a,b,c,d = os.pullEventRaw()
@@ -40,17 +49,20 @@ local function runTail()
             if lastControl and now-lastControl >= 1000 then
                 neutral()
                 owner = nil
+                status("Main link lost. Waiting to pair...")
             end
             if event == "peripheral_detach" and (a == flapSide or a == "right") then
                 neutral()
                 owner = nil
                 if a == "right" then error("Tail modem detached") end
+                status("Waiting for rudder peripheral...")
             elseif event == "timer" and a == timer then
                 timer = os.startTimer(0.1)
             elseif event == "modem_message" then
                 local m = message(a,b,c,d)
                 if m and type(m.main) == "string" and #m.main <= 64 then
                     if m.kind == "hello" and (m.main == owner or (not owner and flap(0))) then
+                        if not owner then status("Waiting for onboard main...") end
                         send("offer",{main=m.main,tail=session})
                     elseif m.kind == "control" and m.tail == session and (not owner or owner == m.main)
                         and service.number(m.throttle,0,15) and m.throttle%1 == 0
@@ -61,10 +73,12 @@ local function runTail()
                         if not flap(m.rudder) then
                             neutral()
                             owner = nil
+                            status("Rudder command failed. Waiting to pair...")
                         else
                             owner, lastSequence, lastControl = m.main,m.sequence,now
                             redstone.setAnalogOutput(throttleSide,m.throttle)
                             send("ack",{main=owner,tail=session,sequence=lastSequence})
+                            status("Paired with onboard main.")
                         end
                     end
                 end
@@ -135,11 +149,13 @@ local function runMain()
     local function serviceLoop()
         while true do
             if pair() then
+                status("Tail paired. On standby for coordinate request.")
                 local request = service.assignment(service.get(owned..".assignment"),service.now())
                 local previous = service.get(owned..".status")
                 if request and request.phase == "prepare" and (request.existing or ship.getName() == request.id)
                     and (not previous or previous[1] ~= request.id or previous[2] == "preparing" or previous[2] == "ready") then
                     service.set(owned..".status",request.id,"preparing")
+                    status("Preparing coordinate flight.")
                     local outcome
                     local ok,result = pcall(function()
                         assert(loadfile(fs.combine(root,"autoPilotF6F.lua")))({
@@ -170,6 +186,10 @@ local function runMain()
                     service.set(owned..".status",request.id,status,rounded(pos.x),rounded(pos.y),rounded(pos.z))
                     print(tostring(outcome or result))
                 end
+            elseif multiple then
+                status("Multiple tails answered. Waiting for one tail...")
+            else
+                status("Waiting for tail ROM to pair...")
             end
             sleep(0.25)
         end
@@ -182,6 +202,8 @@ local function runMain()
     end
     neutral()
     modem.open(channel)
+    print(("F6F main started (%s), ship %s."):format(release,id))
+    status("Waiting for tail ROM to pair...")
     local ok,problem = pcall(parallel.waitForAny,serviceLoop,radio,keepReady)
     link.close()
     neutral()

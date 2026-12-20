@@ -70,6 +70,10 @@ wget run https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/codex/f6f-coo
 Reboot both ROMs after updating the bootstrap’s pinned tag. The two ROMs must
 be on the same VS ship. Computer IDs do not need configuration.
 
+The main terminal reports `Tail paired. On standby for coordinate request.`
+after the tail acknowledges pairing. The ROM Configuration tab continues to
+show `running line 1` while the service is listening.
+
 ## Desktop checks
 
 ```powershell

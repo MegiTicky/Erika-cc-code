@@ -49,12 +49,14 @@ local function runTail(shipId, events)
     local index = 0
     env.os = {getComputerID=function() return 27 end, epoch=function() return now end,
         startTimer=function() return 1 end,pullEventRaw=function() index=index+1; return timeline[index]() end}
-    env.print = function() end
+    local messages = {}
+    env.print = function(message) messages[#messages+1] = message end
     setfenv(assert(loadfile("f6fRom.lua")),env)("tail","f6f-v0.1.0")
     inspect(0,0)
+    return table.concat(messages,"\n")
 end
 
-runTail(101,function(packet,inspect,link,advance)
+local tailStatus = runTail(101,function(packet,inspect,link,advance)
     return {
         function() inspect(0,0); return packet("hello",102) end,
         function() assert(not link()); return packet("hello",101) end,
@@ -66,6 +68,9 @@ runTail(101,function(packet,inspect,link,advance)
         function() inspect(0,0); return "terminate" end,
     }
 end)
+assert(tailStatus:find("F6F tail started",1,true))
+assert(tailStatus:find("Paired with onboard main.",1,true))
+assert(tailStatus:find("Main link lost.",1,true))
 runTail(102,function(packet,inspect,link)
     return {
         function() return packet("hello",101) end,
