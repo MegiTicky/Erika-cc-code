@@ -22,6 +22,7 @@ assert(not service.assignment(assignment,2000))
 local function runTail(shipId, events)
     local power, steering, now = nil,nil,1000
     local offer, ack
+    local flapCalls = 0
     local env = setmetatable({}, {__index=_G})
     local side, channel = "right",service.channel
     env.ship = {getId=function() return shipId end}
@@ -36,14 +37,14 @@ local function runTail(shipId, events)
                 if msg.kind == "offer" then offer = msg.tail end
                 if msg.kind == "ack" then ack = msg.sequence end
             end} end,
-        call=function(_,_,value) steering = value end,
+        call=function(_,_,value) steering = value; flapCalls = flapCalls+1 end,
     }
     local function packet(kind,source,seq,throttle,rudder)
         return "modem_message",side,channel,channel,{kind=kind,ship=tostring(source),release="f6f-v0.1.0",
             main="test_session",tail=offer,sequence=seq,time=now,throttle=throttle,rudder=rudder}
     end
     local inspect = function(throttle,rudder) assert(power == throttle and steering == rudder) end
-    local timeline = events(packet,inspect,function() return offer,ack end,function() now = now+1010 end)
+    local timeline = events(packet,inspect,function() return offer,ack,flapCalls end,function() now = now+1010 end)
     local index = 0
     env.os = {getComputerID=function() return 27 end, epoch=function() return now end,
         startTimer=function() return 1 end,pullEventRaw=function() index=index+1; return timeline[index]() end}
@@ -62,6 +63,13 @@ local tailStatus = runTail(101,function(packet,inspect,link,advance)
         function() local _,ack=link(); assert(ack==1); return packet("control",101,2,8,4) end,
         function() inspect(8,4); return packet("control",102,3,10,9) end,
         function() inspect(8,4); return packet("control",101,2,12,6) end,
+        function() inspect(8,4); return packet("control",101,3,9,4) end,
+        function()
+            local _,ack,calls=link()
+            assert(ack==3 and calls==2,"Repeated rudder command must acknowledge without writing the same angle")
+            inspect(9,4)
+            return packet("control",101,4,8,4)
+        end,
         function() inspect(8,4); advance(); return "timer",1 end,
         function() inspect(0,0); return "terminate" end,
     }

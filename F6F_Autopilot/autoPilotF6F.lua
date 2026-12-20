@@ -1607,12 +1607,13 @@ local function main(mode, side, dropProfile, diveStyle, extra)
             print("Remote throttle and rudder on ROM " .. c.remoteComputer)
         end
         local message
-        if smallBombDrop and not dryRun and logStart and peripheral and parallel then
+        local module = fs.combine(programDir,"f6fBombTelemetry.lua")
+        if smallBombDrop and not dryRun and logStart and peripheral and parallel
+            and (not production or fs.exists(module)) then
             local file = ("f6f_bomb_%d.csv"):format(logStart)
             local ready,recorder,problem = pcall(function()
                 local sensor = radar or peripheral.find("sp_radar")
                 if not sensor or not sensor.scanForEntities then return nil,"entity radar unavailable" end
-                local module = fs.combine(programDir,"f6fBombTelemetry.lua")
                 return assert(loadfile(module))().open(file,sensor)
             end)
             if ready and recorder then

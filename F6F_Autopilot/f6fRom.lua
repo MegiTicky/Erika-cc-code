@@ -26,10 +26,16 @@ end
 
 local function runTail()
     local throttleSide, flapSide = "front", "back"
-    local owner, lastSequence, lastControl
+    local owner, lastSequence, lastControl, appliedRudder
     local function flap(angle)
+        if angle == appliedRudder then return true end
         local ok, result = pcall(peripheral.call,flapSide,"setAngle",angle)
-        return ok and result ~= false
+        if ok and result ~= false then
+            appliedRudder = angle
+            return true
+        end
+        appliedRudder = nil
+        return false
     end
     local function neutral()
         redstone.setAnalogOutput(throttleSide,0)
@@ -52,6 +58,7 @@ local function runTail()
                 status("Main link lost. Waiting to pair...")
             end
             if event == "peripheral_detach" and (a == flapSide or a == "right") then
+                if a == flapSide then appliedRudder = nil end
                 neutral()
                 owner = nil
                 if a == "right" then error("Tail modem detached") end
@@ -133,7 +140,11 @@ local function runMain()
     local owned = "ships.s" .. id
     local link = {
         update=function(now,throttle,slip,approachRudder)
-            assert(healthy(),"Tail pairing or acknowledgement lost")
+            assert(not multiple,"Multiple tails answered during flight")
+            if not healthy() then
+                error(("Tail acknowledgement timed out (%d ms, last ack %d, sent %d)")
+                    :format(lastAck and service.now()-lastAck or -1,ackSequence,sequence),0)
+            end
             if not lastSend or now-lastSend >= 100 then
                 local correction = slip and math.min(math.max((math.abs(slip)-2)*0.5,0),5) or 0
                 local demand = approachRudder or ((slip and slip < 0) and -correction or correction)
