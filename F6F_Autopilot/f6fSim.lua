@@ -235,7 +235,7 @@ local function simulate(run, controller, fit)
         c.targetX, c.targetY, c.targetZ = target.x-0.5,target.y-1,target.z-0.5
         c.releaseTolerance = target.tolerance
         if run.coordinate then
-            c.coordinate, c.approachHeading, c.flatTerrainMode = target, rows[1].track, false
+            c.coordinate, c.approachHeading = target, rows[1].track
         end
     end
     if fit then
@@ -341,11 +341,7 @@ local function simulate(run, controller, fit)
             events[#events+1] = entry
         end
     end
-    local terrain = {}
-    if run.coordinate then
-        setmetatable(terrain,{__index=function() return {top=c.targetY} end})
-    end
-    local result = api.flight(c,route,terrain,nil,c.targetY+c.approachHeight,{stats={}},
+    local result = api.flight(c,route,{},nil,c.targetY+c.approachHeight,{stats={}},
         run.groundStart,link,true,log,radar)
     link.close()
     return {rows=simulated,events=events,ticks=ticks,virtualPulses=pulseCount,result=result,

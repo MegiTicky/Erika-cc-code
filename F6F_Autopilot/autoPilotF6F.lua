@@ -1423,9 +1423,8 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         assert(finite(point.x) and finite(point.y) and finite(point.z), "Invalid coordinate")
         c.coordinate = point
         c.targetX, c.targetY, c.targetZ = math.floor(point.x), point.y-1, math.floor(point.z)
-        c.flightOnly, c.flatTerrainMode = true, false
+        c.flightOnly, c.flatTerrainMode = true, true
         c.approachHeading = production.heading
-        c.loadSurveyChunks = true
     end
     if mode == "climb" then return climbFromAir(c) end
     if mode == "turn" then return testTurn(c,side) end
@@ -1442,7 +1441,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
     end
     validate(c,mode == "survey")
     if smallBombDrop then
-        assert(c.flightOnly and (c.flatTerrainMode or production),"Small Bomb drop expects the direct-flight configuration")
+        assert(c.flightOnly and c.flatTerrainMode,"Small Bomb drop expects the flat direct-flight configuration")
     end
     if mode ~= "survey" and c.releaseEnabled then
         assert(type(c.rack.block) == "string" and c.rack.block:match("^[%w_.-]+:[%w_./-]+$"),
