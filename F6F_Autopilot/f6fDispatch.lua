@@ -305,12 +305,29 @@ local function hitBy(player)
     local p,r = vector("Pos"),vector("Rotation")
     if #p ~= 3 or #r ~= 2 then return end
     local yaw,pitch = math.rad(r[1]),math.rad(r[2])
+    local loadedChunks, cubes = {},{}
     return service.raycast({x=p[1],y=p[2]+1.62,z=p[3]},
         {x=-math.sin(yaw)*math.cos(pitch),y=-math.sin(pitch),z=math.cos(yaw)*math.cos(pitch)},256,
         function(x,y,z)
-            local block = ("%d %d %d"):format(x,y,z)
-            if not run("execute if loaded "..block) then return "unloaded" end
-            if not run("execute if block "..block.." #minecraft:replaceable") then return "hit" end
+            local chunk = math.floor(x/16)..":"..math.floor(z/16)
+            if not loadedChunks[chunk] then
+                if not run(("execute if loaded %d %d %d"):format(x,y,z)) then return "unloaded" end
+                loadedChunks[chunk] = true
+            end
+            local x0,y0,z0 = math.floor(x/4)*4,math.floor(y/4)*4,math.floor(z/4)*4
+            local key = x0..":"..y0..":"..z0
+            local blocks = cubes[key]
+            if not blocks then
+                local ok,result = pcall(commands.getBlockInfos,x0,y0,z0,x0+3,y0+3,z0+3,cfg.dimension)
+                if not ok or type(result) ~= "table" or #result ~= 64 then return "unloaded" end
+                blocks = result
+                cubes[key] = blocks
+            end
+            local block = blocks[(y-y0)*16+(z-z0)*4+x-x0+1]
+            if block.name ~= "minecraft:air" and block.name ~= "minecraft:cave_air"
+                and block.name ~= "minecraft:void_air" and not (block.tags and block.tags["minecraft:replaceable"]) then
+                return "hit"
+            end
         end)
 end
 

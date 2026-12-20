@@ -1002,5 +1002,17 @@ missionTick,packets,replayTime=0,{},1000
 missionEnv.fs.open=function() return nil,"Out of space" end
 local dryOk, dryError=pcall(mission,"42","dry-run")
 assert(not dryOk and tostring(dryError):find("requires a writable flight log",1,true) and #packets==0)
+-- CraftOS loadfile gives the onboard controller no shell API.
+local romEnv = setmetatable({shell=false}, {__index=missionEnv})
+romEnv.fs = setmetatable({combine=function(dir,name) return dir.."/"..name end},{__index=missionEnv.fs})
+local configRequested
+romEnv.loadfile = function(path)
+    configRequested = path
+    return missionEnv.loadfile(path)
+end
+local romMission = setfenv(assert(loadfile("autoPilotF6F.lua")),romEnv)
+local romOk, romError = pcall(romMission,{coordinate={x=3,y=18,z=50},heading=0,programDir="/f6f/bundle"})
+assert(not romOk and tostring(romError):find("requires a writable flight log",1,true),tostring(romError))
+assert(configRequested == "/f6f/bundle/autoPilotF6F.config.lua")
 print("F6F terrain cache, flat mission, dive, radar tracking, and recovery tests passed")
 

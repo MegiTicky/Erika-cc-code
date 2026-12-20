@@ -1408,7 +1408,9 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         return
     end
     assert(ship,"Run on the onboard F6F computer with CC:VS")
-    local path = fs.combine(fs.getDir(shell.getRunningProgram()),"autoPilotF6F.config.lua")
+    local programDir = production and assert(production.programDir,"Missing onboard program directory")
+        or fs.getDir(shell.getRunningProgram())
+    local path = fs.combine(programDir,"autoPilotF6F.config.lua")
     local c = assert(loadfile(path))()
     if dryRun then
         c.dryRun, c.releaseEnabled = true, false
@@ -1453,7 +1455,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
             assert(type(c.radarShipDecks) == "table", "radarShipDecks must be keyed by decimal ship ID strings")
             local deck = c.radarShipDecks[radarShipId]
             if deck ~= nil then
-                local module = fs.combine(fs.getDir(shell.getRunningProgram()),"f6fShipFootprint.lua")
+                local module = fs.combine(programDir,"f6fShipFootprint.lua")
                 c.shipFootprint = assert(loadfile(module))()
                 local valid, reason = c.shipFootprint.validateProfile(deck)
                 assert(valid, "Invalid radar deck for ship " .. radarShipId .. ": " .. tostring(reason))
@@ -1602,7 +1604,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
             local ready,recorder,problem = pcall(function()
                 local sensor = radar or peripheral.find("sp_radar")
                 if not sensor or not sensor.scanForEntities then return nil,"entity radar unavailable" end
-                local module = fs.combine(fs.getDir(shell.getRunningProgram()),"f6fBombTelemetry.lua")
+                local module = fs.combine(programDir,"f6fBombTelemetry.lua")
                 return assert(loadfile(module))().open(file,sensor)
             end)
             if ready and recorder then

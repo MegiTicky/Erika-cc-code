@@ -14,7 +14,7 @@ dispatcher writes `/f6f-dispatch.state` and its backup.
 
 For the first test, stage the F6F on a clear runway facing down it, or start
 while it is already flying. Start both ROMs and find the ship ID from
-`ship.getId()` or the VS ship list. Use ROM release `f6f-v0.1.3` or later.
+`ship.getId()` or the VS ship list. Use ROM release `f6f-v0.1.4` or later.
 
 ```text
 f6f/f6fDispatch existing <ship-id>

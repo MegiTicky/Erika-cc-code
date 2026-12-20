@@ -159,7 +159,8 @@ local function runMain()
                     local outcome
                     local ok,result = pcall(function()
                         assert(loadfile(fs.combine(root,"autoPilotF6F.lua")))({
-                            coordinate=request.coordinate, heading=request.heading, link=link, existing=request.existing,
+                            coordinate=request.coordinate, heading=request.heading, link=link,
+                            existing=request.existing, programDir=root,
                             awaitLaunch=function()
                                 repeat
                                     assert(healthy(),"Tail pairing lost before launch")

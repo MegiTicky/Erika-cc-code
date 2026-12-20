@@ -1,6 +1,6 @@
 local role, version = ...
 assert(role == "main" or role == "tail", "Usage: f6fBoot <main|tail> [release tag]")
-version = version or "f6f-v0.1.3"
+version = version or "f6f-v0.1.4"
 assert(version:match("^f6f%-v%d+%.%d+%.%d+$"), "Expected an F6F release tag")
 local base = "https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/"..version.."/F6F_Autopilot/"
 local directory = "/f6f/"..version

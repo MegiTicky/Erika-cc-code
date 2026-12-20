@@ -82,6 +82,7 @@ print("F6F coordinate raycast, assignment and isolated tail watchdog tests passe
 local function runDispatcher(mode)
     local env = setmetatable({}, {__index=_G})
     local time,placed,teleported,announced,removed = 1000,false,false,false,0
+    local rayReads, chunkChecks = 0,0
     local storage,files,tickets = {},{},{}
     local scores = {f6f_spy=1}
     local selected = mode == "existing" and "101" or "102"
@@ -114,7 +115,16 @@ local function runDispatcher(mode)
         serializeJSON=function(value) return value.text or value[1].text end}
     env.commands = {
         getBlockPosition=function() return 0,10,0 end,
-        getBlockInfos=function()
+        getBlockInfos=function(_,y,_,_,top)
+            if top-y == 3 then
+                rayReads = rayReads+1
+                local blocks = {}
+                for i=1,64 do
+                    local blockY = y+math.floor((i-1)/16)
+                    blocks[i] = {name=blockY == 8 and "minecraft:stone" or "minecraft:air"}
+                end
+                return blocks
+            end
             assert(mode ~= "existing","Existing mode checked the VMod spawn volume")
             local blocks={}
             for i=1,2560 do blocks[i]={name="minecraft:air"} end
@@ -129,7 +139,7 @@ local function runDispatcher(mode)
             if score then scores[score]=0; return true end
             if command:find("data get entity Tester Pos",1,true) then return true,{"Tester: [0d, 16d, 0d]"} end
             if command:find("data get entity Tester Rotation",1,true) then return true,{"Tester: [0f, 90f]"} end
-            if command:match("^execute if block") then return not command:match("^execute if block %-?%d+ 8 ") end
+            if command:match("^execute if loaded") then chunkChecks=chunkChecks+1; return true end
             if command:match("^tellraw Tester F6F coordinate") then scores.f6f_go=1; return true end
             if command:match("^tellraw Tester Recovered") then announced=true; return true end
             local action,position=command:match("^forceload (%w+) (.+)$")
@@ -195,6 +205,7 @@ local function runDispatcher(mode)
         :gsub("pasteYawOffset = nil","pasteYawOffset = 0",1)
         :gsub("validatedSchematic = false","validatedSchematic = true",1)
     setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)(mode,selected)
+    assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
     assert(announced and teleported == (mode ~= "existing") and ((mode=="existing") ~= placed)
         and not next(tickets) and removed>0,
         ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
