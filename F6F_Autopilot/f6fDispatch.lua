@@ -2,7 +2,7 @@
 local cfg = {
     dimension = "minecraft:overworld",
     teams = {Blue=true, Red=true},
-    schematic = "Aircraft_F6F_autobomber_v0.2.7_coordinate.vschem",
+    schematic = "Aircraft_F6F_autobomber_system.vschem",
     spawnY = 150,
     spawnRadius = 800,
     area = {minX=3300,maxX=6600,minZ=4700,maxZ=7900},

@@ -39,9 +39,9 @@ Minecraft command storage. The spotter raycast uses world blocks.
 
 ## VMod spawn
 
-The launcher reads `Aircraft_F6F_autobomber_v0.2.7_coordinate.vschem` from the
+The launcher reads `Aircraft_F6F_autobomber_system.vschem` from the
 instance-level `VMod-Schematics` folder. The source is
-`Aircraft_F6F_autobomber_v0.2.7.vschem`. Grand Operation’s VMod 0.1.3 workflow
+the 0.2.8 source schematic. Grand Operation’s VMod 0.1.3 workflow
 loads the filename including `.vschem`, places it with a parenthesized
 rotation, and verifies the new ship via radar because the command status alone
 is unreliable.
