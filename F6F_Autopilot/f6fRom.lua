@@ -165,7 +165,14 @@ local function runMain()
                 local previous = service.get(owned..".status")
                 local ready = request and (request.existing and request.phase == "launch"
                     or not request.existing and request.phase == "prepare" and ship.getName() == request.id)
-                if ready and (not previous or previous[1] ~= request.id
+                if ready and request.dryRun then
+                    if not previous or previous[1] ~= request.id or previous[2] ~= "target_received" then
+                        local target = request.coordinate
+                        service.set(owned..".status",request.id,"target_received",
+                            ("%.5f"):format(target.x),("%.5f"):format(target.y),("%.5f"):format(target.z))
+                        print(("Test target received: %.2f %.2f %.2f"):format(target.x,target.y,target.z))
+                    end
+                elseif ready and (not previous or previous[1] ~= request.id
                     or not request.existing and (previous[2] == "preparing" or previous[2] == "ready")) then
                     service.set(owned..".status",request.id,"preparing")
                     status("Preparing coordinate flight.")

@@ -262,13 +262,11 @@ local function launch(status)
         not service.number(tonumber(status[3]),service.now()-1500,service.now()) then return end
     local p = job.spawn
     local yaw = math.rad(job.heading)
-    local launchY = job.launchY or p.y
-    if job.testFlight then print(("Launching dry run at %d %d %d"):format(p.x,launchY,p.z)) end
     setPhase("launching")
     local selector = "@v[id="..job.ship..",limit=1]"
     assert(run("vs set-static "..selector.." false"),"Could not release static hold")
     assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
-        selector,p.x,launchY,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
+        selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
         math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
     assign("launch")
     setPhase("in_flight")
@@ -310,6 +308,14 @@ local function worker()
         assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
         local pending = service.get("ships.s"..job.ship..".assignment")
         if not pending or pending[2] ~= job.id then assign("prepare") end
+        if job.testFlight then
+            if status and status[2] == "target_received" then
+                job.success = true
+                return finish(("Ship %s received target %s and is held for manual positioning."):format(
+                    job.ship,table.concat(status,", ",3)))
+            end
+            return
+        end
         return launch(status)
     end
     -- An interrupted launch is never repeated. If the aircraft was released, track it.
@@ -342,20 +348,17 @@ if testFlight then
         local target = {x=flightConfig.targetX+0.5,y=flightConfig.targetY+1,z=flightConfig.targetZ+0.5}
         local heading = service.heading(target.x-x,target.z-z)
         local yawOffset = cfg.pasteYawOffset or 0
-        local launchY = math.max(y,cfg.spawnY,
-            math.floor(flightConfig.targetY+flightConfig.aircraftDepth+flightConfig.flatMinimumAboveTarget)+1)
         local now = service.now()
         job = {id=("f6f_%d"):format(now),target=target,heading=heading,chunks={},phase="accepted",
-            expiry=now+240000,testFlight=true,spawn={x=x,y=y,z=z},launchY=launchY}
+            expiry=now+240000,testFlight=true,spawn={x=x,y=y,z=z}}
         save()
         local ok,err = pcall(function()
             leaseAround(x,z)
             sleep(0.5)
-            assert(spawnClear(x,launchY,z),"Launch volume blocked at Y "..launchY)
             job.baseline = nearby(x,z,48)
             job.placeUntil = service.now()+12000
             setPhase("placing")
-            print(("Test paste %s at %d %d %d; dry-run waypoint %.1f %.1f %.1f"):format(
+            print(("Test paste %s at %d %d %d; target %.1f %.1f %.1f"):format(
                 job.id,x,y,z,target.x,target.y,target.z))
             showFeedback("vmod schem load-from-sever "..cfg.schematic)
             showFeedback(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(x,y,z,-heading+yawOffset,job.id))

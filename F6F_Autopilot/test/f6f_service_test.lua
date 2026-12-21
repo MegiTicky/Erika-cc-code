@@ -176,7 +176,7 @@ local function runDispatcher(mode)
         scanForShips=function() return shipPos and {{id=selected,pos=shipPos}} or {} end,
     }
     env.print = function(message)
-        if testFlight and message:find("Recovered. Manual control.",1,true) then announced=true end
+        if testFlight and message:find("held for manual positioning",1,true) then announced=true end
     end
     -- ComputerCraft allows yielding through pcall. The desktop Lua 5.1 VM does not.
     env.pcall = function(fn,...) return true,fn(...) end
@@ -206,6 +206,7 @@ local function runDispatcher(mode)
             return {name="minecraft:air"}
         end,
         getBlockInfos=function(_,y,_,_,top)
+            assert(not testFlight,"Spawn test must not scan the launch volume")
             if top-y == 3 then
                 rayReads = rayReads+1
                 local blocks = {}
@@ -249,11 +250,14 @@ local function runDispatcher(mode)
             end
             if command:match("^vs teleport") then
                 assert(mode ~= "existing","Existing mode teleported the aircraft")
-                if testFlight then assert(command:find(" 0 150 0 ",1,true)) end
+                assert(not testFlight,"Spawn test must not teleport the ship")
                 teleported=true
                 return true
             end
-            if command:match("^vs set%-static") then assert(mode ~= "existing","Existing mode changed the ship hold") end
+            if command:match("^vs set%-static") then
+                assert(mode ~= "existing","Existing mode changed the ship hold")
+                assert(not testFlight or command:match(" true$"),"Spawn test released the ship hold")
+            end
             local field,value=command:match("^data modify storage f6f:coordinate_service ([%w_.]+) set value '(.+)'$")
             if field then
                 storage[field]=value
@@ -269,9 +273,11 @@ local function runDispatcher(mode)
                     local status="ships.s"..selected..".status"
                     if value:find("|prepare|",1,true) then
                         assert(mode ~= "existing","Existing mode requested launch preparation")
-                        storage[status]=request.."|ready|"..time
+                        storage[status]=testFlight and request.."|target_received|4714.5|18|5925.5"
+                            or request.."|ready|"..time
                     end
                     if value:find("|launch|",1,true) then
+                        assert(not testFlight,"Spawn test issued a launch assignment")
                         assert(teleported == (mode ~= "existing"))
                         storage[status]=request.."|recovered|1|152|3"
                     end
@@ -315,7 +321,7 @@ local function runDispatcher(mode)
         dispatcher(mode,selected)
         assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
     end
-    assert(announced and teleported == (mode ~= "existing") and ((mode=="existing") ~= placed)
+    assert(announced and teleported == (mode ~= "existing" and not testFlight) and ((mode=="existing") ~= placed)
         and not next(tickets) and (mode=="existing" or removed>0),
         ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
             tostring(mode),tostring(placed),tostring(teleported),tostring(announced),removed))
@@ -324,4 +330,4 @@ end
 runDispatcher()
 runDispatcher("existing")
 runDispatcher("spawn-test")
-print("F6F mocked dispatcher spawned, existing, and spawn-test flight workflows passed")
+print("F6F mocked dispatcher spawned, existing, and spawn-test target handoff workflows passed")
