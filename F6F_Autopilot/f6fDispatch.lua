@@ -135,7 +135,12 @@ end
 
 local function showFeedback(command)
     local ok,lines = run(command)
-    for _,line in ipairs(lines or {}) do print(line) end
+    print(("%s -> %s"):format(command,ok and "ok" or "FAILED"))
+    if type(lines) == "table" then
+        for _,line in ipairs(lines) do print("  "..tostring(line)) end
+    elseif lines ~= nil then
+        print("  "..tostring(lines))
+    end
     return ok
 end
 
