@@ -6,10 +6,10 @@ local cfg = {
     spawnY = 150,
     spawnRadius = 800,
     area = {minX=3300,maxX=6600,minZ=4700,maxZ=7900},
-    pasteYawOffset = nil, -- Measure on a release-disconnected test paste.
+    pasteYawOffset = 0, -- Stable system schematic test orientation.
     teleportEulerOffset = -90,
     launchSpeed = 40,
-    validatedSchematic = false,
+    validatedSchematic = true,
 }
 
 local mode, argument = ...
