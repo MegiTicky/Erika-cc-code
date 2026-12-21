@@ -491,7 +491,7 @@ assert(tonumber(columns[27])==-65 and tonumber(columns[30])==15 and tonumber(col
 assert(#packets==3 and packets[1].packet.throttle==0 and packets[2].packet.throttle==0 and packets[2].left==15,
     "Fast drop turn should cut throttle while keeping bank authority")
 
-missionTick,packets,abortTick=0,{},100
+missionTick,packets,abortTick=0,{},24
 logLines,closed={},false
 local steep=math.rad(32)
 missionEnv.ship.getWorldspacePosition=function() return {x=0,y=missionTick<3 and 130 or 157,z=0} end
@@ -506,8 +506,8 @@ columns={}
 for value in (climbRow .. ","):gmatch("([^,]*),") do columns[#columns+1]=value end
 assert(tonumber(columns[28])==8,"Drop-mode climb should ease into altitude with an 8 degree cap")
 assert(tonumber(columns[35])==0,"Overspeed climb should cut throttle")
-assert(missionTick==18 and closed and not modemOpen)
-assert(logLines[#logLines]:find("Full down elevator did not lower the nose",1,true))
+assert(missionTick==24 and closed and not modemOpen)
+assert(logLines[#logLines]:find("Manual control requested",1,true))
 assert(packets[#packets].packet.throttle==0 and packets[#packets].packet.rudder==0)
 assert(outputs.top==0 and outputs.bottom==0 and outputs.back==0)
 missionTick,packets,abortTick=0,{},5
@@ -1011,9 +1011,13 @@ romEnv.loadfile = function(path)
     return missionEnv.loadfile(path)
 end
 local romMission = setfenv(assert(loadfile("autoPilotF6F.lua")),romEnv)
-local romOk, romError = pcall(romMission,{coordinate={x=3,y=18,z=50},heading=0,programDir="/f6f/bundle",
-    awaitLaunch=function() error("ROM preparation reached") end})
-assert(not romOk and tostring(romError):find("ROM preparation reached",1,true),tostring(romError))
+romEnv.ship = setmetatable({
+    getWorldspacePosition=function() return {x=0,y=49,z=0} end,
+    getVelocity=function() return {x=0,y=-4,z=0} end,
+},{__index=missionEnv.ship})
+local romOk, romError = pcall(romMission,{coordinate={x=3,y=18,z=50},heading=90,programDir="/f6f/bundle",
+    dryRun=true,onAirborne=function() error("ROM guidance reached") end})
+assert(not romOk and tostring(romError):find("ROM guidance reached",1,true),tostring(romError))
 assert(configRequested == "/f6f/bundle/autoPilotF6F.config.lua")
 print("F6F terrain cache, flat mission, dive, radar tracking, and recovery tests passed")
 

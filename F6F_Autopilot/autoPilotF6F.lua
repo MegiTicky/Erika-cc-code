@@ -505,7 +505,7 @@ local function coordinatedBank(state, error, usingTrack, gap, s, maxBank, statio
     return (state.opposite or direction)*clamp(math.max(distance*1.15,minimumBank),0,maxBank), false
 end
 
-local function openDropLog(dryRun)
+local function openDropLog(dryRun,requireLog)
     local start = os.epoch("utc")
     local name = (dryRun and "f6f_dry_run_%d.csv" or "f6f_drop_%d.csv"):format(start)
     local file, err = fs.open(name,"w")
@@ -523,7 +523,7 @@ local function openDropLog(dryRun)
         if not ok then
             active = false
             print("Drop log stopped: " .. tostring(why))
-            if dryRun then error(why,0) end
+            if requireLog then error(why,0) end
         end
     end
     local header = "seconds,tick,phase,decision,x,y,z,vx,vy,vz,speed,track,heading,pitch,bank,distance,track_error,pullout_y,impact_x,impact_y,impact_z,impact_s,miss,stable_ticks,clearance,control_gap_s,bank_cmd,pitch_cmd,roll_rate,roll_left_out,roll_right_out,pitch_up_out,pitch_down_out,rudder_cmd,throttle_cmd"
@@ -660,10 +660,9 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local dropClimbPitch = radarTarget and c.climbPitch or 8
     local flat = c.flatTerrainMode
     local flatFloor = flat and (c.targetY+c.flatMinimumAboveTarget+c.aircraftDepth)
-    local clearedStart = not groundStart
+    local clearedStart = not groundStart and not c.freshPaste
     local turnState = {}
     local shipMotion = {}
-    local pitchDownSince, pitchAtLimit
     local startedAt = os.epoch("utc")
     local phaseStartedAt, stoppedSince = startedAt, nil
     local function enter(nextPhase, reason)
@@ -1112,7 +1111,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     if targetAvailable and s.speed >= c.minTurnSpeed then
                         retryPending, extendRange = false, targetDistance
                         approachSteering, holdApproachTrack = false, false
-                        pitchDownSince, pitchAtLimit, diveStartedAt, closestPrediction = nil, nil, nil, nil
+                        diveStartedAt, closestPrediction = nil, nil
                         previousPrediction, oldestPrediction, predictionHeight = nil, nil, nil
                         turnState = {}
                         enter("EXTEND")
@@ -1225,15 +1224,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             local localThrottle
             if not link then localThrottle = throttle end
             local left, right, up, down = setControls(c,s,bank,desiredPitch,localThrottle,pull,quietRoll)
-            if smallBombDrop and phase ~= "DIVE" and phase ~= "RECOVER" and s.pitch >= 20 and down == 15 then
-                if not pitchDownSince or s.pitch < pitchAtLimit-2 then
-                    pitchDownSince, pitchAtLimit = now,s.pitch
-                elseif now-pitchDownSince >= 750 then
-                    dropDecision = "pitch not responding to full down elevator"
-                end
-            else
-                pitchDownSince = nil
-            end
             if log then
                 log(totalTicks,samplePhase,dropDecision,{s=s,distance=targetDistance,error=targetError,floor=dropFloor,
                     hit=dropHit,flightTime=dropTime,projectedShip=projectedShip,miss=dropMiss,stable=entryStable or stable,clearance=clearance,gap=gap,
@@ -1243,9 +1233,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                      commandPhase=phase,steeringError=radarTarget and targetAvailable and steeringError or nil,
                     impactSteeringError=impactSteeringError,
                      footprintMode=deckProfile and "deck" or "point",deckInside=deckInside})
-            end
-            if dropDecision == "pitch not responding to full down elevator" then
-                return "Full down elevator did not lower the nose. Manual control."
             end
             if totalTicks % 20 == 0 then
                 print(("%s X %.0f Y %.0f Z %.0f spd %.1f vY %.1f track %.0f bank %.0f pitch %.0f clear %.0f")
@@ -1430,7 +1417,8 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.flightOnly, c.flatTerrainMode = true, true
         dryRun = production.dryRun == true
         c.dryRun, c.releaseEnabled = dryRun, not dryRun
-        if not production.existing then c.approachHeading = production.heading end
+        c.freshPaste = not production.existing
+        if c.freshPaste then c.approachHeading = production.heading end
     end
     if mode == "climb" then return climbFromAir(c) end
     if mode == "turn" then return testTurn(c,side) end
@@ -1479,9 +1467,10 @@ local function main(mode, side, dropProfile, diveStyle, extra)
     local link, log, closeLog, logStart
     local ok, message = pcall(function()
         if smallBombDrop then
-            log, closeLog, logStart = openDropLog(dryRun)
-            if dryRun then
-                assert(log,"Dry run requires a writable flight log")
+            local requireLog = dryRun and not production
+            log, closeLog, logStart = openDropLog(dryRun,requireLog)
+            if requireLog then assert(log,"Dry run requires a writable flight log") end
+            if dryRun and log then
                 log(0,"START",(radarShipId and "Radar" or "Fixed-coordinate") .. " dry run. Release output disabled.")
                 if trial then log(0,"START","Trial controller: radar_pd") end
             end
@@ -1551,22 +1540,13 @@ local function main(mode, side, dropProfile, diveStyle, extra)
             if read() ~= "RELEASE" then return "Start cancelled" end
             if rack then verifyRack(c,rack) end
         end
-        if production then
-            link = production.link
-            if not production.existing then production.awaitLaunch() end
-        end
+        if production then link = production.link end
         local current = telemetry(c)
-        if production and not production.existing then
-            assert(current.speed >= c.minTurnSpeed and current.speed <= c.maxDiveSpeed and
-                math.abs(signedAngle(current.track-production.heading)) <= c.trackTolerance and
-                math.abs(signedAngle(current.yaw-production.heading)) <= c.trackTolerance,
-                "Airborne heading or speed is outside the launch envelope")
-        end
         route = routeFor(c,current.pos,current.track)
         local groundStart
         if flat then
-            groundStart=current.speed < 3 and math.abs(current.vel.y) < 1
-            if not groundStart then
+            groundStart=not c.freshPaste and current.speed < 3 and math.abs(current.vel.y) < 1
+            if not groundStart and not c.freshPaste then
                 assert(current.pos.y-c.aircraftDepth > c.targetY+c.flatMinimumAboveTarget,
                     "Airborne start is below the flat-mode altitude floor")
             end

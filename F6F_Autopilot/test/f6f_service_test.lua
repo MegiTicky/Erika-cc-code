@@ -174,24 +174,18 @@ testClimbLink()
 local function runDispatcher(mode,targetOnly,scenario)
     local testFlight = mode == "spawn-test"
     local env = setmetatable({}, {__index=_G})
-    local time,placed,teleported,announced,removed = 1000,false,false,false,0
+    local time,placed,announced,removed = 1000,false,false,0
     local rayReads, chunkChecks = 0,0
     local storage,files,tickets = {},{},{}
     local scores = {f6f_spy=1}
     local selected = mode == "existing" and "101" or "102"
-    local shipPos,visibleAt,receiptAt,pasteName
+    local visibleAt,receiptAt,pasteName
     local islandIds = {"100","101","102"}
-    local radio = {
-        scanForPlayers=function() return {{nickname="Tester"}} end,
-        scanForShips=function()
-            assert(not testFlight,"The fresh paste test must work without radar scans")
-            return shipPos and time>=visibleAt and {{id=selected,pos=shipPos}} or {}
-        end,
-    }
     env.print = function(message)
         if testFlight then
             local outcome = scenario == "duplicate" and "Multiple main ROMs registered"
-                or scenario == "timeout" and "No paired main ROM registered" or "received target"
+                or scenario == "timeout" and "No paired main ROM registered"
+                or targetOnly and "received target" or "Recovered. Manual control."
             if message:find(outcome,1,true) then announced=true end
         end
     end
@@ -210,7 +204,7 @@ local function runDispatcher(mode,targetOnly,scenario)
         end,
     }
     env.shell = {getRunningProgram=function() return "f6fDispatch.lua" end}
-    env.peripheral = {find=function() if mode ~= "existing" and not testFlight then return radio end end}
+    env.peripheral = {find=function() end}
     env.loadfile = function(name)
         return setfenv(assert(loadfile(name)),env)
     end
@@ -263,26 +257,15 @@ local function runDispatcher(mode,targetOnly,scenario)
                 if x then
                     assert(tonumber(y)==(testFlight and 20 or 150))
                     assert(not placed,"Duplicate placement")
-                    placed,shipPos=true,{x=tonumber(x),y=tonumber(y),z=tonumber(z)}
+                    placed=true
                     visibleAt=time+(testFlight and 70000 or 0)
-                    if testFlight then
-                        pasteName = assert(command:match("(f6f_%d+%-)$"))
-                        assert(storage["testPastes."..pasteName:sub(1,-2)..".expiry"])
-                    end
+                    pasteName = assert(command:match("(f6f_%d+%-)$"))
+                    assert(storage["testPastes."..pasteName:sub(1,-2)..".expiry"])
                 end
                 return false -- VMod return value is not a placement acknowledgement.
             end
-            if command:match("^vs teleport") then
-                assert(mode ~= "existing","Existing mode teleported the aircraft")
-                assert(not testFlight,"Spawn test must not teleport the ship")
-                teleported=true
-                return true
-            end
-            if command:match("^vs set%-static") then
-                assert(not targetOnly,"Target-only test changed the ship hold")
-                assert(mode ~= "existing","Existing mode changed the ship hold")
-                assert(not testFlight or command=="vs set-static @v[id="..selected..",limit=1] true")
-            end
+            assert(not command:match("^vs teleport") and not command:match("^vs set%-static"),
+                "Dispatch must leave the aircraft free to fly under its own power")
             local field,value=command:match("^data modify storage f6f:coordinate_service ([%w_.]+) set value '(.+)'$")
             if field then
                 storage[field]=value
@@ -299,14 +282,13 @@ local function runDispatcher(mode,targetOnly,scenario)
                     end
                     local status="ships.s"..selected..".status"
                     if value:find("|prepare|",1,true) then
-                        assert(mode ~= "existing","Existing mode requested launch preparation")
-                        storage[status]=testFlight and request.."|target_received|4714.5|18|5925.5"
-                            or request.."|ready|"..time
-                        if testFlight then receiptAt=time+60000 end
+                        assert(targetOnly,"Only the target receipt test should use prepare")
+                        storage[status]=request.."|target_received|4714.5|18|5925.5"
+                        receiptAt=time+60000
                     end
                     if value:find("|launch|",1,true) then
-                        assert(not testFlight,"Spawn test issued a launch assignment")
-                        assert(teleported == (mode ~= "existing"))
+                        assert(not targetOnly,"Target-only test issued a launch assignment")
+                        if pasteName then assert(time<visibleAt+1000,"Dispatch delayed after ROM registration") end
                         storage[status]=request.."|recovered|1|152|3"
                     end
                 end
@@ -317,7 +299,7 @@ local function runDispatcher(mode,targetOnly,scenario)
             if field and field:match("^testPastes%.f6f_%d+%.roms$") then
                 if not pasteName or time<visibleAt or scenario=="timeout" then return false end
                 local report = ('s%s: "%s2"'):format(islandIds[3],pasteName)
-                if scenario=="duplicate" and time>=visibleAt+500 then
+                if scenario=="duplicate" then
                     report = report..(", s%s: '%s0'"):format(islandIds[1],pasteName)
                 end
                 return true,{"Storage f6f:coordinate_service has the following contents: {"..report.."}"}
@@ -358,11 +340,10 @@ local function runDispatcher(mode,targetOnly,scenario)
         dispatcher(mode,selected)
         assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
     end
-    assert(announced and teleported == (mode ~= "existing" and not testFlight)
-        and placed == (mode~="existing" and not targetOnly)
+    assert(announced and placed == (mode~="existing" and not targetOnly)
         and not next(tickets) and (mode=="existing" or targetOnly or removed>0),
-        ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
-            tostring(mode),tostring(placed),tostring(teleported),tostring(announced),removed))
+        ("Dispatcher incomplete (%s): placed=%s, reported=%s, removed=%d"):format(
+            tostring(mode),tostring(placed),tostring(announced),removed))
 end
 
 runDispatcher()

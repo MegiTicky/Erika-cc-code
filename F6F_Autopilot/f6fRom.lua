@@ -162,21 +162,19 @@ local function runMain()
             if pair() then
                 status("Tail paired. On standby for coordinate request.")
                 local name = ship.getName()
-                if type(name) == "string" then service.reportTestPaste(name,id) end
+                service.reportTestPaste(name,id)
                 local request = service.assignment(service.get(owned..".assignment"),service.now())
                 local previous = service.get(owned..".status")
-                local ready = request and (request.dryRun and request.phase == "prepare"
-                    or request.existing and request.phase == "launch"
-                    or not request.existing and request.phase == "prepare" and name == request.id)
-                if ready and request.dryRun then
+                if request and request.dryRun and request.phase == "prepare" then
                     if not previous or previous[1] ~= request.id or previous[2] ~= "target_received" then
                         local target = request.coordinate
                         service.set(owned..".status",request.id,"target_received",
                             ("%.5f"):format(target.x),("%.5f"):format(target.y),("%.5f"):format(target.z))
                         print(("Test target received: %.2f %.2f %.2f"):format(target.x,target.y,target.z))
                     end
-                elseif ready and (not previous or previous[1] ~= request.id
-                    or not request.existing and (previous[2] == "preparing" or previous[2] == "ready")) then
+                elseif request and request.phase == "launch"
+                    and (request.existing or service.pasteRequest(name) == request.id)
+                    and (not previous or previous[1] ~= request.id) then
                     service.set(owned..".status",request.id,"preparing")
                     status("Preparing coordinate flight.")
                     local outcome
@@ -184,16 +182,6 @@ local function runMain()
                         assert(loadfile(fs.combine(root,"autoPilotF6F.lua")))({
                             coordinate=request.coordinate, heading=request.heading, link=link,
                             existing=request.existing, programDir=root, dryRun=request.dryRun,
-                            awaitLaunch=function()
-                                repeat
-                                    assert(healthy(),"Tail pairing lost before launch")
-                                    service.set(owned..".status",request.id,"ready",service.now())
-                                    local current = service.assignment(service.get(owned..".assignment"),service.now())
-                                    assert(current and current.id == request.id,"Assignment cancelled or expired")
-                                    if current.phase == "launch" then return end
-                                    sleep(0.1)
-                                until false
-                            end,
                             onTakeoff=function()
                                 flying = true
                                 service.set(owned..".status",request.id,"takeoff")

@@ -7,7 +7,7 @@ reports its last coordinates.
 ## Ground Command Computer
 
 Install `f6fDispatch.lua` and `f6fService.lua` in the same directory.
-Attach a Some Peripherals radar for automatic VMod spawning. Edit the operating area and eligible
+Edit the operating area and eligible
 Minecraft teams at the top of `f6fDispatch.lua`. Keep
 one dispatcher running per world. Use a persistent computer because the
 dispatcher writes `/f6f-dispatch.state` and its backup.
@@ -39,17 +39,15 @@ Minecraft command storage. The spotter raycast uses world blocks.
 
 ## VMod spawn
 
-The launcher reads `Aircraft_F6F_autobomber_system.vschem` from the
-instance-level `VMod-Schematics` folder. The source is
-the 0.2.8 source schematic. Grand Operation’s VMod 0.1.3 workflow
-loads the filename including `.vschem`, places it with a parenthesized
-rotation, and verifies the new ship via radar because the command status alone
-is unreliable.
+The dispatcher reads `Aircraft_F6F_autobomber_system.vschem` from the
+instance-level `VMod-Schematics` folder. After the paste, the paired main
+ROM registers its ship ID and receives the coordinate directly. Guidance
+starts in CLIMB from the aircraft’s actual motion under normal physics.
 
-Test-paste the acceptance schematic in the local world. Verify release wiring,
-the onboard chunk loader, the redstone boot, the ship’s actual heading after
-paste, and its hold and launch behavior. Set `pasteYawOffset` from the measured
-heading and set `validatedSchematic = true` after those checks.
+Run `f6fDispatch spawn-test flight` for a fresh paste 10 blocks above the
+dispatcher and a dry-run flight to the default coordinate. This mode keeps the
+release output disabled. The automatic dispatch uses the configured airspace
+and the schematic’s `pasteYawOffset`.
 
 ```text
 f6f/f6fDispatch validate

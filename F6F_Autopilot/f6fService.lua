@@ -75,8 +75,12 @@ function service.get(path)
     return fields
 end
 
+function service.pasteRequest(name)
+    return type(name) == "string" and name:match("^(f6f_%d+)%-%d*$")
+end
+
 function service.reportTestPaste(name, shipId)
-    local request = name:match("^(f6f_%d+)%-%d*$")
+    local request = service.pasteRequest(name)
     if not request then return end
     local path = "testPastes."..request
     local expiry = service.get(path..".expiry")
@@ -92,7 +96,7 @@ function service.testPasteShips(request)
     if not ok then return {} end
     local ships = {}
     for shipId,name in table.concat(lines," "):gmatch("s(%d+):%s*['\"]([%w_-]+)['\"]") do
-        if name:match("^"..request.."%-%d*$") then ships[shipId] = name end
+        if service.pasteRequest(name) == request then ships[shipId] = name end
     end
     return ships
 end

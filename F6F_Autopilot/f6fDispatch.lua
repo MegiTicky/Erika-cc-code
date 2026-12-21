@@ -7,8 +7,6 @@ local cfg = {
     spawnRadius = 800,
     area = {minX=3300,maxX=6600,minZ=4700,maxZ=7900},
     pasteYawOffset = 0, -- Stable system schematic test orientation.
-    teleportEulerOffset = -90,
-    launchSpeed = 40,
     validatedSchematic = true,
 }
 
@@ -34,9 +32,8 @@ end
 local configured = type(area) == "table"
     and service.number(area.minX,-worldLimit,worldLimit) and service.number(area.maxX,area.minX,worldLimit)
     and service.number(area.minZ,-worldLimit,worldLimit) and service.number(area.maxZ,area.minZ,worldLimit)
-    and service.number(cfg.teleportEulerOffset,-360,360)
     and service.number(cfg.spawnY,-40,295) and cfg.spawnY%1 == 0
-    and service.number(cfg.spawnRadius,400,2500) and service.number(cfg.launchSpeed,35,65)
+    and service.number(cfg.spawnRadius,400,2500)
 local spawnReady = cfg.validatedSchematic and service.number(cfg.pasteYawOffset,-360,360)
 local calibrationMessage = "Automatic spawn needs a verified test paste. Set pasteYawOffset and validatedSchematic in f6fDispatch.lua, or start with existing <ship-id>."
 if mode == "validate" then
@@ -162,7 +159,6 @@ if mode == "spawn-test" and not testFlight then
         for id in pairs(baseline) do candidates[id] = nil end
         local id,pos = next(candidates)
         if id and not next(candidates,id) and math.abs(pos.y-y) <= 24 then
-            showFeedback("vs set-static "..name.." true")
             print(("Radar confirmed ship %s at %.1f %.1f %.1f"):format(id,pos.x,pos.y,pos.z))
             return
         end
@@ -208,13 +204,27 @@ local function finish(reason)
     setPhase("cleanup")
 end
 
+local function pasteAircraft(feedback)
+    local p = job.spawn
+    service.set("testPastes."..job.id..".expiry",job.expiry)
+    setPhase("registering")
+    local name = job.id.."-"
+    if job.testFlight then
+        print(("Test paste %s at %d %d %d"):format(name,p.x,p.y,p.z))
+        print(("Target %.1f %.1f %.1f"):format(job.target.x,job.target.y,job.target.z))
+    end
+    feedback("vmod schem load-from-sever "..cfg.schematic)
+    feedback(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(
+        p.x,p.y,p.z,-job.heading+(cfg.pasteYawOffset or 0),name))
+    print("Waiting for the pasted main ROM to pair and register.")
+end
+
 local function prepare()
     if job.existing then
         job.ship, job.heading = job.existing, 0
         setPhase("dispatching")
         return
     end
-    if not radar then return finish("Automatic VMod spawning needs a radar to confirm the new ship. Existing mode works without one.") end
     if not spawnReady then return finish(calibrationMessage) end
     for _=1,12 do
         local angle = math.random()*2*math.pi
@@ -223,62 +233,21 @@ local function prepare()
         if inArea(x,z,64) then
             leaseAround(x,z)
             sleep(0.5)
-            local baseline = nearby(x,z,48)
-            if next(baseline) == nil and spawnClear(x,cfg.spawnY,z) then
+            if spawnClear(x,cfg.spawnY,z) then
                 job.spawn = {x=x,y=cfg.spawnY,z=z}
-                job.baseline = baseline
                 job.heading = service.heading(job.target.x-x,job.target.z-z)
-                job.placeUntil = service.now()+12000
-                setPhase("placing")
-                run("vmod schem load-from-sever "..cfg.schematic)
-                run(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(
-                    x,cfg.spawnY,z,-job.heading+cfg.pasteYawOffset,job.id))
-                return
+                return pasteAircraft(showFeedback)
             end
         end
     end
     finish("No clear spawn at Y "..cfg.spawnY)
 end
 
-local function placement()
-    local p = job.spawn
-    local candidates = nearby(p.x,p.z,48)
-    for id in pairs(job.baseline or {}) do candidates[id] = nil end
-    local id,pos = next(candidates)
-    if id and not next(candidates,id) and math.abs(pos.y-p.y) <= 24 then
-        if run("vs set-static "..job.id.." true") then
-            job.ship = id
-            setPhase("booting")
-            assign("prepare")
-            return
-        end
-        if service.now() > job.placeUntil then
-            return finish("Radar saw ship "..id..", but the static hold failed. Use spawn-test target "..id..".")
-        end
-    end
-    if service.now() > job.placeUntil then finish("Radar did not confirm a single new ship near the paste point") end
-end
-
-local function launch(status)
-    if not status or status[2] ~= "ready" or
-        not service.number(tonumber(status[3]),service.now()-1500,service.now()) then return end
-    local p = job.spawn
-    local yaw = math.rad(job.heading)
-    setPhase("launching")
-    local selector = "@v[id="..job.ship..",limit=1]"
-    assert(run("vs set-static "..selector.." false"),"Could not release static hold")
-    assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
-        selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
-        math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
-    assign("launch")
-    setPhase("in_flight")
-end
-
 local function worker()
     local now = service.now()
     if job.phase == "cleanup" then
         if job.ship then run("data remove storage "..service.storage.." ships.s"..job.ship..".assignment") end
-        if job.registration then run("data remove storage "..service.storage.." testPastes."..job.id) end
+        if job.spawn then run("data remove storage "..service.storage.." testPastes."..job.id) end
         releaseTickets({})
         if not next(job.chunks) then
             tell(job.player,{text=job.reason,color=job.success and "green" or "yellow"})
@@ -292,42 +261,28 @@ local function worker()
         if job.phase == "registering" then
             return finish("No paired main ROM registered for paste "..job.id.."- before the deadline.")
         end
-        if job.testFlight and job.ship then
+        if job.targetOnly then
             return finish("No target acknowledgement. Retry with spawn-test target "..job.ship..".")
         end
         return finish("F6F request expired. Check the aircraft in game.")
     end
     if job.phase == "accepted" then return prepare() end
-    if job.phase == "placing" then
-        if job.testFlight then return finish("This paste used the old radar test. Run spawn-test flight for a fresh paste.") end
-        return placement()
+    if job.phase == "placing" or (job.phase == "booting" and not job.targetOnly and not job.existing) then
+        return finish("This request used the previous paste workflow. Start a fresh request.")
     end
-    if job.registration then
+    if job.phase == "registering" then
         local ships = service.testPasteShips(job.id)
         local id = next(ships)
-        local second = id and next(ships,id)
+        if not id then return end
+        local second = next(ships,id)
         if second then
             return finish(("Multiple main ROMs registered for the paste (%s, %s)."):format(id,second))
         end
-        if job.phase == "registering" then
-            if not id then return end
-            if not job.firstReportAt then
-                job.firstReportAt = now
-                save()
-                print(("Main ROM registered as ship %s. Checking for other reports."):format(id))
-            end
-            if now-job.firstReportAt < 2000 then return end
-            local pending = service.assignment(service.get("ships.s"..id..".assignment"),now)
-            if pending and pending.id ~= job.id then return finish("Ship "..id.." already has a pending assignment.") end
-            if not showFeedback("vs set-static @v[id="..id..",limit=1] true") then
-                return finish("Main ROM registered, but the static hold failed for ship "..id..".")
-            end
-            job.ship = id
-            setPhase("booting")
-            print(("Sending the test target to ship %s."):format(id))
-            assign("prepare")
-            return
-        end
+        local pending = service.assignment(service.get("ships.s"..id..".assignment"),now)
+        if pending and pending.id ~= job.id then return finish("Ship "..id.." already has a pending assignment.") end
+        job.ship = id
+        setPhase("dispatching")
+        print(("Sending coordinates to ship %s."):format(id))
     end
     local status = service.get("ships.s"..job.ship..".status")
     if status and status[1] ~= job.id then status = nil end
@@ -336,28 +291,19 @@ local function worker()
         return finish((job.success and "Recovered. Manual control." or "F6F stopped.")..
             " Last position "..table.concat(status,", ",3))
     end
-    if job.existing and (job.phase == "dispatching" or job.phase == "booting") then
+    if job.phase == "dispatching" or (job.existing and job.phase == "booting") then
         if not status or job.phase == "booting" then assign("launch") end
         setPhase("in_flight")
         return
     end
     if job.phase == "booting" then
-        -- VMod can unfreeze after placement, so reassert the hold during boot.
-        if not job.targetOnly then
-            assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
-        end
         local pending = service.get("ships.s"..job.ship..".assignment")
         if not pending or pending[2] ~= job.id then assign("prepare") end
-        if job.testFlight then
-            if status and status[2] == "target_received" then
-                job.success = true
-                local positionStatus = job.targetOnly and "." or " and is held for manual positioning."
-                return finish(("Ship %s received target %s%s"):format(
-                    job.ship,table.concat(status,", ",3),positionStatus))
-            end
-            return
+        if status and status[2] == "target_received" then
+            job.success = true
+            return finish(("Ship %s received target %s."):format(job.ship,table.concat(status,", ",3)))
         end
-        return launch(status)
+        return
     end
     -- An interrupted launch is never repeated. If the aircraft was released, track it.
     local last = job.last or job.spawn
@@ -377,6 +323,7 @@ local function worker()
     elseif status and status[2] == "airborne" and job.phase ~= "airborne" then
         setPhase("airborne")
         tell(job.player,{text="F6F airborne.",color="green"})
+        if job.testFlight then print(("Ship %s started airborne guidance."):format(job.ship)) end
     end
 end
 
@@ -397,21 +344,13 @@ if testFlight then
         else
             local x,y,z = testPosition()
             local heading = service.heading(target.x-x,target.z-z)
-            local yawOffset = cfg.pasteYawOffset or 0
             job = {id=("f6f_%d"):format(now),target=target,heading=heading,chunks={},phase="accepted",
-                expiry=now+240000,testFlight=true,registration=true,spawn={x=x,y=y,z=z}}
+                expiry=now+240000,testFlight=true,spawn={x=x,y=y,z=z}}
             save()
             local ok,err = pcall(function()
                 leaseAround(x,z)
                 sleep(0.5)
-                service.set("testPastes."..job.id..".expiry",job.expiry)
-                setPhase("registering")
-                local pasteName = job.id.."-"
-                print(("Test paste %s at %d %d %d; target %.1f %.1f %.1f"):format(
-                    pasteName,x,y,z,target.x,target.y,target.z))
-                showFeedback("vmod schem load-from-sever "..cfg.schematic)
-                showFeedback(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(x,y,z,-heading+yawOffset,pasteName))
-                print("Waiting for the pasted main ROM to pair and register.")
+                pasteAircraft(showFeedback)
             end)
             if not ok then finish(tostring(err)) end
         end
