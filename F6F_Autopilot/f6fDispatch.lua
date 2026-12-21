@@ -8,6 +8,7 @@ local cfg = {
     area = {minX=3300,maxX=6600,minZ=4700,maxZ=7900},
     pasteYawOffset = 0, -- Stable system schematic test orientation.
     validatedSchematic = true,
+    releaseEnabled = true,
 }
 
 local mode, argument, shipArgument = ...
@@ -48,7 +49,8 @@ local radar = peripheral.find("sp_radar")
 local objectives = {use="f6f_spy",confirm="f6f_go",cancel="f6f_cancel"}
 local item = [[minecraft:spyglass{display:{Name:'{"text":"F6F Spotter","italic":false}'},f6f_spotter:1b}]]
 local stateFile = "/f6f-dispatch.state"
-local job, sessions = nil, {}
+local heartbeatTimeout = 10000
+local job, sessions, cleanup = nil, {}, {}
 local dim = "execute in " .. cfg.dimension .. " run "
 local function run(command) return commands.exec(dim .. command) end
 local function tell(player,message)
@@ -58,7 +60,7 @@ end
 local function save()
     local tmp = stateFile..".new"
     local file = assert(fs.open(tmp,"w"))
-    file.write(textutils.serialize(job or false))
+    file.write(textutils.serialize({active=job or false,cleanup=cleanup}))
     file.close()
     local previous = stateFile..".prev"
     if fs.exists(previous) then fs.delete(previous) end
@@ -71,6 +73,9 @@ if fs.exists(found) then
     local file = assert(fs.open(found,"r"))
     local saved = textutils.unserialize(file.readAll())
     file.close()
+    if type(saved) == "table" and type(saved.cleanup) == "table" then
+        cleanup, saved = saved.cleanup, saved.active
+    end
     assert(saved == false or type(saved) == "table" and type(saved.chunks) == "table"
         and type(saved.id) == "string" and saved.id:match("^f6f_%d+$"),"Invalid dispatcher journal")
     job = saved or nil
@@ -81,12 +86,15 @@ local function setPhase(phase)
     save()
 end
 
-local function releaseTickets(keep)
-    for key,chunk in pairs(job.chunks) do
+local function releaseTickets(tickets,keep)
+    for key,chunk in pairs(tickets) do
         if not keep[key] then
             local pos = ("%d %d"):format(chunk.x,chunk.z)
-            if not run("forceload query "..pos) or run("forceload remove "..pos) then
-                job.chunks[key] = nil
+            local loaded,lines = run("forceload query "..pos)
+            local absent = not loaded and type(lines) == "table"
+                and table.concat(lines," "):find("is not marked for force loading",1,true)
+            if absent or run("forceload remove "..pos) then
+                tickets[key] = nil
                 save()
             end
         end
@@ -102,14 +110,23 @@ local function leaseAround(x,z)
             local key = tx..":"..tz
             keep[key] = true
             local pos = ("%d %d"):format(tx,tz)
-            if not job.chunks[key] and not run("forceload query "..pos) then
-                job.chunks[key] = {x=tx,z=tz}
-                save()
-                assert(run("forceload add "..pos),"Could not force-load chunk "..pos)
+            if not job.chunks[key] then
+                for _,pending in pairs(cleanup) do
+                    if pending.chunks[key] then
+                        job.chunks[key], pending.chunks[key] = pending.chunks[key], nil
+                        save()
+                        break
+                    end
+                end
+                if not run("forceload query "..pos) then
+                    job.chunks[key] = {x=tx,z=tz}
+                    save()
+                    assert(run("forceload add "..pos),"Could not force-load chunk "..pos)
+                end
             end
         end
     end
-    releaseTickets(keep)
+    releaseTickets(job.chunks,keep)
 end
 
 local function nearby(x,z,distance)
@@ -172,10 +189,13 @@ local function reportedPosition(id)
     if not fields or #fields ~= 4 then return end
     local now = service.now()
     local x,y,z = tonumber(fields[2]),tonumber(fields[3]),tonumber(fields[4])
-    if service.number(tonumber(fields[1]),now-2000,now) and service.number(x,-worldLimit,worldLimit)
+    local timestamp = tonumber(fields[1])
+    if not service.number(timestamp,0,now) then return end
+    if timestamp >= now-2000 and service.number(x,-worldLimit,worldLimit)
         and service.number(y,-2048,2047) and service.number(z,-worldLimit,worldLimit) then
-        return {x=x,y=y,z=z}
+        return {x=x,y=y,z=z},timestamp
     end
+    return nil,timestamp
 end
 
 local function spawnClear(x,y,z)
@@ -194,14 +214,82 @@ end
 
 local function assign(phase)
     local target = job.target
+    local source = job.testFlight and "test" or job.existing and "existing"
+        or job.releaseEnabled == false and "pasted-dry" or "pasted"
     service.set("ships.s"..job.ship..".assignment",service.version,job.id,job.expiry,
         ("%.5f"):format(target.x),("%.5f"):format(target.y),("%.5f"):format(target.z),
-        ("%.5f"):format(job.heading),phase,job.testFlight and "test" or job.existing and "existing" or "pasted")
+        ("%.5f"):format(job.heading),phase,source)
 end
 
 local function finish(reason)
     job.reason = reason
     setPhase("cleanup")
+end
+
+local function retire()
+    local finished = job
+    local names = {}
+    if job.spawn and not job.testFlight and not job.existing then
+        local base = job.id.."-"
+        local mainName = job.mainName
+        for _,suffix in ipairs({"0","1","2",""}) do
+            local name = base..suffix
+            if name ~= mainName then names[#names+1] = name end
+        end
+        if service.pasteRequest(mainName) == job.id then names[#names+1] = mainName end
+    end
+    cleanup[job.id] = {chunks=job.chunks,names=names,ship=job.ship,spawn=job.spawn ~= nil}
+    job = nil
+    save()
+    return finished
+end
+
+local nextCleanup = 0
+local function cleanPending()
+    local now = service.now()
+    if now < nextCleanup then return end
+    nextCleanup = now+2000
+    for id,pending in pairs(cleanup) do
+        local changed = false
+        if pending.ship then
+            local path = "ships.s"..pending.ship..".assignment"
+            local assignment = service.get(path)
+            if not assignment or assignment[2] ~= id or run("data remove storage "..service.storage.." "..path) then
+                pending.ship = nil
+                changed = true
+            end
+        end
+        if pending.spawn then
+            run("data remove storage "..service.storage.." testPastes."..id)
+            pending.spawn = false
+            changed = true
+        end
+        local retry = {}
+        for _,name in ipairs(pending.names) do
+            if service.pasteRequest(name) == id then
+                local ok,lines = run("vs delete "..name)
+                -- VS returns the number of matches, including zero for a missing name.
+                local feedback = type(lines) == "table" and table.concat(lines," ") or ""
+                if not ok and not feedback:match("Deleted 0 ships?") then
+                    retry[#retry+1] = name
+                    if not pending.warned then
+                        print("F6F cleanup will retry "..name..": "..feedback)
+                    end
+                end
+            end
+        end
+        if #retry ~= #pending.names then changed = true end
+        pending.names = retry
+        releaseTickets(pending.chunks,{})
+        if not pending.ship and not pending.spawn and #retry == 0 and not next(pending.chunks) then
+            cleanup[id] = nil
+            if pending.warned then print(id..": Cleanup complete.") end
+            changed = true
+        elseif not pending.warned then
+            pending.warned, changed = true, true
+        end
+        if changed then save() end
+    end
 end
 
 local function pasteAircraft(feedback)
@@ -246,15 +334,14 @@ end
 local function worker()
     local now = service.now()
     if job.phase == "cleanup" then
-        if job.ship then run("data remove storage "..service.storage.." ships.s"..job.ship..".assignment") end
-        if job.spawn then run("data remove storage "..service.storage.." testPastes."..job.id) end
-        releaseTickets({})
-        if not next(job.chunks) then
-            tell(job.player,{text=job.reason,color=job.success and "green" or "yellow"})
-            print(job.id..": "..job.reason)
-            job = nil
-            save()
-        end
+        local finished = retire()
+        nextCleanup = 0
+        local cleaned,problem = pcall(cleanPending)
+        if not cleaned then print(tostring(problem)) end
+        local reason = finished.reason
+        if cleanup[finished.id] then reason = reason.." Cleanup pending." end
+        tell(finished.player,{text=reason,color=finished.success and "green" or "yellow"})
+        print(finished.id..": "..reason)
         return
     end
     if now > job.expiry then
@@ -280,7 +367,7 @@ local function worker()
         end
         local pending = service.assignment(service.get("ships.s"..id..".assignment"),now)
         if pending and pending.id ~= job.id then return finish("Ship "..id.." already has a pending assignment.") end
-        job.ship = id
+        job.ship, job.mainName = id, ships[id]
         setPhase("dispatching")
         print(("Sending coordinates to ship %s."):format(id))
     end
@@ -288,10 +375,18 @@ local function worker()
     if status and status[1] ~= job.id then status = nil end
     if status and (status[2] == "recovered" or status[2] == "failed") then
         job.success = status[2] == "recovered"
-        return finish((job.success and "Recovered. Manual control." or "F6F stopped.")..
-            " Last position "..table.concat(status,", ",3))
+        local reason = job.success and "Recovered. Manual control." or "F6F stopped."
+        if job.spawn and not job.testFlight then
+            if status[6] == "departed" then reason = "F6F completed its departure."
+            elseif status[6] == "departure_timeout" then reason = "F6F departure timed out."
+            elseif status[6] == "no_release" then
+                reason, job.success = "F6F recovered without release.", false
+            else reason = job.success and "F6F recovered." or reason end
+        end
+        return finish(reason.." Last position "..table.concat(status,", ",3,math.min(#status,5)))
     end
     if job.phase == "dispatching" or (job.existing and job.phase == "booting") then
+        if not job.launchAt then job.launchAt = now; save() end
         if not status or job.phase == "booting" then assign("launch") end
         setPhase("in_flight")
         return
@@ -306,8 +401,23 @@ local function worker()
         return
     end
     -- An interrupted launch is never repeated. If the aircraft was released, track it.
-    local last = job.last or job.spawn
-    local pos = not job.existing and (reportedPosition(job.ship) or (last and nearby(last.x,last.z,140)[job.ship]))
+    local pos, timestamp = reportedPosition(job.ship)
+    local heartbeat = status and (status[2] == "takeoff" or status[2] == "airborne"
+        or job.phase == "takeoff" or job.phase == "airborne")
+    if heartbeat then
+        if not job.lastContact then
+            job.lastContact = now
+            if job.phase == "airborne" or job.phase == "takeoff" then
+                job.lastContact = timestamp or job.launchAt or job.expiry-240000
+            end
+            save()
+        end
+        if now-math.max(timestamp or 0,job.lastContact) >= heartbeatTimeout then
+            return finish("F6F aircraft contact lost.")
+        end
+    end
+    local last = not job.existing and (job.last or job.spawn)
+    pos = not job.existing and (pos or (last and nearby(last.x,last.z,140)[job.ship]))
     if pos then
         job.last = pos
         local key = math.floor(pos.x/16)..":"..math.floor(pos.z/16)
@@ -443,11 +553,13 @@ local function playerTick(player)
             tell(player,{text=calibrationMessage,color="yellow"})
         elseif session then
             local acceptedAt = service.now()
+            local releaseEnabled = not not existing or cfg.releaseEnabled == true
             job = {id=("f6f_%d"):format(acceptedAt),target=session.point,player=player,chunks={},
-                phase="accepted",expiry=acceptedAt+240000,existing=existing or nil}
+                phase="accepted",expiry=acceptedAt+240000,existing=existing or nil,releaseEnabled=releaseEnabled}
             save()
             sessions[player] = nil
-            tell(player,{text="F6F preparing. Bomb release enabled.",color="green"})
+            tell(player,{text=releaseEnabled and "F6F preparing. Bomb release enabled."
+                or "F6F preparing. Release disabled.",color="green"})
         end
     elseif score(player,objectives.use) > 0 then
         clear(player,objectives.use)
@@ -478,6 +590,10 @@ local function runWorker()
                 print(tostring(err))
                 if job.phase ~= "cleanup" then finish("F6F fault. Review the dispatcher terminal.") end
             end
+        end
+        if next(cleanup) then
+            local ok,err = pcall(cleanPending)
+            if not ok then print(tostring(err)) end
         end
         sleep(0.2)
     end

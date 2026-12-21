@@ -109,9 +109,11 @@ function service.assignment(fields, now)
         or not service.number(x,-29999000,29999000) or not service.number(y,-64,320)
         or not service.number(z,-29999000,29999000) or not service.number(heading,-360,360)
         or (fields[8] ~= "prepare" and fields[8] ~= "launch")
-        or (fields[9] ~= "existing" and fields[9] ~= "pasted" and fields[9] ~= "test") then return end
+        or (fields[9] ~= "existing" and fields[9] ~= "pasted" and fields[9] ~= "test"
+            and fields[9] ~= "pasted-dry") then return end
     return {id=fields[2], expiry=expiry, coordinate={x=x,y=y,z=z}, heading=heading,
-        phase=fields[8], existing=fields[9] == "existing", dryRun=fields[9] == "test"}
+        phase=fields[8], existing=fields[9] == "existing",
+        dryRun=fields[9] == "test" or fields[9] == "pasted-dry", testDeparture=fields[9] == "pasted-dry"}
 end
 
 return service

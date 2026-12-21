@@ -182,6 +182,7 @@ local function runMain()
                         assert(loadfile(fs.combine(root,"autoPilotF6F.lua")))({
                             coordinate=request.coordinate, heading=request.heading, link=link,
                             existing=request.existing, programDir=root, dryRun=request.dryRun,
+                            testDeparture=request.testDeparture,
                             onTakeoff=function()
                                 flying = true
                                 service.set(owned..".status",request.id,"takeoff")
@@ -197,9 +198,16 @@ local function runMain()
                     flying,lastSend,rudder,sentThrottle = false,nil,nil,nil
                     neutral()
                     local pos = ship.getWorldspacePosition()
-                    local status = ok and outcome == "Recovery complete. Manual control." and "recovered" or "failed"
+                    local detail = ok and ({
+                        ["Departure complete."]="departed",
+                        ["Departure timed out."]="departure_timeout",
+                        ["Recovered without release."]="no_release",
+                        ["Recovery complete. Manual control."]="recovered",
+                    })[outcome]
+                    local status = detail and "recovered" or "failed"
                     local function rounded(n) return ("%.2f"):format(n) end
-                    service.set(owned..".status",request.id,status,rounded(pos.x),rounded(pos.y),rounded(pos.z))
+                    service.set(owned..".status",request.id,status,rounded(pos.x),rounded(pos.y),rounded(pos.z),
+                        detail or "failed")
                     print(tostring(outcome or result))
                 end
             elseif multiple then

@@ -181,6 +181,12 @@ local function runDispatcher(mode,targetOnly,scenario)
     local selected = mode == "existing" and "101" or "102"
     local visibleAt,receiptAt,pasteName
     local islandIds = {"100","101","102"}
+    local lost, pasteCount, deleteAttempts, remaining = false,0,{},{}
+    local refusedTicket
+    if scenario == "lost" then
+        env.math = setmetatable({random=function() return 0 end},{__index=math})
+        remaining.unrelated = true
+    end
     env.print = function(message)
         if testFlight then
             local outcome = scenario == "duplicate" and "Multiple main ROMs registered"
@@ -208,7 +214,13 @@ local function runDispatcher(mode,targetOnly,scenario)
     env.loadfile = function(name)
         return setfenv(assert(loadfile(name)),env)
     end
-    env.textutils = {serialize=function(value) return value end,unserialize=function(value) return value end,
+    local function copy(value)
+        if type(value) ~= "table" then return value end
+        local result = {}
+        for key,entry in pairs(value) do result[key] = copy(entry) end
+        return result
+    end
+    env.textutils = {serialize=copy,unserialize=copy,
         serializeJSON=function(value) return value.text or value[1].text end}
     env.commands = {
         getBlockPosition=function() return 0,10,0 end,
@@ -243,23 +255,51 @@ local function runDispatcher(mode,targetOnly,scenario)
             if command:find("data get entity Tester Rotation",1,true) then return true,{"Tester: [0f, 90f]"} end
             if command:match("^execute if loaded") then chunkChecks=chunkChecks+1; return true end
             if command:match("^tellraw Tester F6F coordinate") then scores.f6f_go=1; return true end
-            if command:match("^tellraw Tester Recovered") then announced=true; return true end
+            if command:match("^tellraw Tester F6F aircraft contact lost") then
+                assert(time < 30000 and command:find("Cleanup pending",1,true))
+                lost=true
+                return true
+            end
+            if command:match("^tellraw Tester Recovered") or command:match("^tellraw Tester F6F recovered") then
+                announced=true; return true
+            end
             local action,position=command:match("^forceload (%w+) (.+)$")
             assert(not action or mode ~= "existing","Existing mode issued a chunk ticket command")
             assert(not action or not targetOnly,"Target-only test issued a chunk ticket command")
-            if action=="query" then return tickets[position] == true end
+            if action=="query" then return tickets[position] == true,{"is not marked for force loading"} end
             if action=="add" then tickets[position]=true; return true end
-            if action=="remove" then tickets[position]=nil; removed=removed+1; return true end
+            if action=="remove" then
+                if scenario=="lost" and pasteCount==1 then
+                    refusedTicket = refusedTicket or position
+                    if refusedTicket == position then return false,{"Temporary ticket failure"} end
+                end
+                tickets[position]=nil; removed=removed+1; return true
+            end
+            local delete = command:match("^vs delete (.+)$")
+            if delete then
+                assert(not testFlight and mode ~= "existing" and delete:match("^f6f_%d+%-%d?$"))
+                deleteAttempts[delete] = (deleteAttempts[delete] or 0)+1
+                if scenario == "lost" and pasteCount == 1 and delete:match("%-1$") and deleteAttempts[delete] == 1 then
+                    return false,{"Temporary deletion failure"}
+                end
+                local count = remaining[delete] and 1 or 0
+                remaining[delete] = nil
+                return count > 0,{("Deleted %d ships!"):format(count)},count
+            end
             if command:match("^vmod schem") then
                 assert(not targetOnly,"Target-only test called VMod")
                 assert(mode ~= "existing","Existing mode called VMod")
                 local x,y,z=command:match("^vmod schem place (%-?%d+) (%d+) (%-?%d+)")
                 if x then
                     assert(tonumber(y)==(testFlight and 20 or 150))
-                    assert(not placed,"Duplicate placement")
+                    assert(not placed or scenario=="lost" and lost and pasteCount==1,"Duplicate placement")
                     placed=true
+                    pasteCount=pasteCount+1
                     visibleAt=time+(testFlight and 70000 or 0)
                     pasteName = assert(command:match("(f6f_%d+%-)$"))
+                    if not testFlight then
+                        for index=0,2 do remaining[pasteName..index] = true end
+                    end
                     assert(storage["testPastes."..pasteName:sub(1,-2)..".expiry"])
                 end
                 return false -- VMod return value is not a placement acknowledgement.
@@ -289,13 +329,22 @@ local function runDispatcher(mode,targetOnly,scenario)
                     if value:find("|launch|",1,true) then
                         assert(not targetOnly,"Target-only test issued a launch assignment")
                         if pasteName then assert(time<visibleAt+1000,"Dispatch delayed after ROM registration") end
-                        storage[status]=request.."|recovered|1|152|3"
+                        if scenario == "lost" then
+                            local assignment = assert(service.assignment({value:match(
+                                "^(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)$")},time))
+                            assert(assignment.dryRun and assignment.testDeparture)
+                        end
+                        if scenario=="lost" and pasteCount==1 then
+                            storage[status]=request.."|airborne"
+                            storage["ships.s"..selected..".position"]=time.."|800|150|0"
+                        else
+                            storage[status]=request.."|recovered|1|152|3"
+                        end
                     end
                 end
                 return true
             end
             field=command:match("^data get storage f6f:coordinate_service ([%w_.]+)$")
-            assert(field ~= "ships.s101.position","Existing mode looked up a position")
             if field and field:match("^testPastes%.f6f_%d+%.roms$") then
                 if not pasteName or time<visibleAt or scenario=="timeout" then return false end
                 local report = ('s%s: "%s2"'):format(islandIds[3],pasteName)
@@ -322,7 +371,7 @@ local function runDispatcher(mode,targetOnly,scenario)
                     thread[2]=time+delay*1000
                 end
             end
-            if announced then return end
+            if announced or lost and pasteCount==1 and not env.restarted then return end
             time=time+100
         end
     end}
@@ -332,13 +381,25 @@ local function runDispatcher(mode,targetOnly,scenario)
     source = source:gsub("area = {[^}]+}", "area = {minX=-1500,maxX=1500,minZ=-1500,maxZ=1500}",1)
         :gsub("pasteYawOffset = nil","pasteYawOffset = 0",1)
         :gsub("validatedSchematic = false","validatedSchematic = true",1)
+    if scenario == "lost" then source = source:gsub("releaseEnabled = true","releaseEnabled = false",1) end
     local dispatcher = setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)
     if testFlight then
         env.parallel.waitForAny(function() dispatcher(mode,targetOnly and "target" or "flight",selected) end)
         assert(rayReads==0 and chunkChecks==0)
     else
         dispatcher(mode,selected)
-        assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
+        if scenario == "lost" then
+            assert(lost and next(tickets) and files["/f6f-dispatch.state"].active == false)
+            env.restarted = true
+            scores.f6f_spy = 1
+            dispatcher(mode,selected)
+            assert(pasteCount == 2 and remaining.unrelated
+                and not next(files["/f6f-dispatch.state"].cleanup),"Restart did not complete isolated cleanup")
+            remaining.unrelated = nil
+            assert(not next(remaining),"A dispatched island survived cleanup")
+        else
+            assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
+        end
     end
     assert(announced and placed == (mode~="existing" and not targetOnly)
         and not next(tickets) and (mode=="existing" or targetOnly or removed>0),
@@ -347,6 +408,7 @@ local function runDispatcher(mode,targetOnly,scenario)
 end
 
 runDispatcher()
+runDispatcher(nil,false,"lost")
 runDispatcher("existing")
 runDispatcher("spawn-test")
 runDispatcher("spawn-test",true)

@@ -256,6 +256,7 @@ function trials.coordinate(controller,simulate,describe)
         local phase = previous and previous.data.commandPhase or "CLIMB"
         local range = previous and previous.data.distance-2 or config.spawnRadius
         row.x,row.z = point.x,point.z-range
+        if phase == "DEPART" then row.z = previous.s.z+2 end
         row.y = previous and altitude or config.spawnY
         if phase == "DIVE" then
             row.y,row.vy,row.pitch = 105,-20,-35
@@ -269,6 +270,27 @@ function trials.coordinate(controller,simulate,describe)
     assert(math.abs(report.rows[1].data.distance-config.spawnRadius) < 0.01,"Wrong coordinate range")
     assert(summary.dive and report.result == "Recovery complete. Manual control.","Coordinate mission did not dive and recover")
     assert(report.virtualPulses == 0,"Coordinate run sent a release pulse")
+    base.disposable = true
+    local departure = simulate(base,controller)
+    local firstDeparture, lastDeparture
+    for _,sample in ipairs(departure.rows) do
+        if sample.data.commandPhase == "DEPART" then
+            firstDeparture, lastDeparture = firstDeparture or sample, sample
+        end
+    end
+    local distance = firstDeparture and lastDeparture.s.z-firstDeparture.s.z or -1
+    assert(departure.result == "Departure complete." and departure.virtualPulses == 0
+        and math.abs(distance-498) < 0.01,
+        ("Dry-run disposal did not finish its 500-block departure: %s, last sample %.1f")
+            :format(departure.result,distance))
+    local movingScript = base.script
+    base.script = function(row,previous)
+        if previous and previous.data.commandPhase == "DEPART" then row.z = previous.s.z; return row end
+        return movingScript(row,previous)
+    end
+    assert(simulate(base,controller).result == "Departure timed out.","Departure did not time out")
+    base.script,base.disposable = movingScript,nil
+    print("  Disposable coordinate flight completed 500-block departure with release disabled.")
     base.groundStart = true
     local airborneScript = base.script
     base.script = function(row,previous)

@@ -241,6 +241,7 @@ local function simulate(run, controller, fit)
         c.releaseTolerance = target.tolerance
         if run.coordinate then
             c.coordinate = target
+            c.disposable = run.disposable
             radar = {fixed=true,position=target}
         end
     end

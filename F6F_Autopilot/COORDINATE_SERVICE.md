@@ -1,8 +1,10 @@
 # F6F coordinate flight service
 
 Coordinate flights activate the bomb release output when the prediction and
-flight checks pass. A recovered aircraft stays in the world and the service
-reports its last coordinates.
+flight checks pass. After recovery, a production-spawned aircraft flies
+500 blocks on its recovery track before the service removes its VMod islands
+by exact paste name. The departure lasts at most 30 seconds. The service
+reports the last coordinates. Existing aircraft stay in the world.
 
 ## Ground Command Computer
 
@@ -57,6 +59,16 @@ f6f/f6fDispatch
 The spawn defaults are 800 blocks from the marked coordinate and world Y 150.
 Only the bearing varies. The dispatcher skips locations with insufficient
 clearance.
+
+The dispatcher closes an acknowledged flight after 10 seconds without a
+position update. It accepts a new request while failed ship deletions or
+chunk-ticket removals retry in the background. Restarting the dispatcher
+resumes pending cleanup from its journal.
+
+For an in-game check of automatic deletion, set `releaseEnabled = false`
+in the dispatcher and start it in normal mode. Confirm a coordinate with
+the spotter and watch for departure and deletion of all three islands.
+The `spawn-test` diagnostics keep the pasted aircraft for inspection.
 
 ## ROM commands
 

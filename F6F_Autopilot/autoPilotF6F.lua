@@ -656,6 +656,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local recoveryAltitude = smallBombDrop and c.smallBombRecoveryHeight
         and c.targetY+c.smallBombRecoveryHeight or altitude
     local recoverTrack, recoverHeight, closestPrediction
+    local departureOrigin, departureAborted
     local previousPrediction, oldestPrediction, predictionHeight
     local dropClimbPitch = radarTarget and c.climbPitch or 8
     local flat = c.flatTerrainMode
@@ -699,6 +700,8 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
         if event == "terminate" then return "Manual control requested" end
         if event == "char" and id:lower() == "a" then
             if phase == "TAKEOFF" then return "Takeoff aborted. Manual control." end
+            if phase == "DEPART" then return "Departure interrupted." end
+            departureAborted = true
             if phase == "RECOVER" then cancelRetry("manual abort")
             else recover(telemetry(c),"manual abort") end
         elseif event == "timer" and id == timer then
@@ -794,7 +797,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 local fault, faultHeight
                 if survey.stats.error then fault = "terrain scanner failed: " .. survey.stats.error
                 elseif gap > c.controlDelay then fault = "flight control delayed"
-                elseif now-startedAt >= c.flightTimeout*1000 then fault = "flight timeout"
+                elseif phase ~= "DEPART" and now-startedAt >= c.flightTimeout*1000 then fault = "flight timeout"
                 elseif not localTop then fault = "outside surveyed terrain"
                 elseif flat and clearedStart and s.pos.y <= flatFloor+delayLoss then
                     fault, faultHeight = "flat altitude floor",flatFloor+c.recoveryLoss+delayLoss
@@ -804,6 +807,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     fault = "dive speed limit"
                 end
                 if fault then
+                    if phase == "DEPART" then return "Departure stopped: "..fault end
                     if phase == "RECOVER" then cancelRetry(fault)
                     else recover(s,fault,faultHeight) end
                 end
@@ -1107,8 +1111,13 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             if phase == "RECOVER" then
                 if (flat or clearance >= c.clearanceMargin) and s.pos.y >= recoverHeight-c.altitudeTolerance
                     and s.vel.y >= 0 and math.abs(s.roll) <= c.bankTolerance and releaseTicks == 0 then
-                    if not retryPending then return "Recovery complete. Manual control." end
-                    if targetAvailable and s.speed >= c.minTurnSpeed then
+                    if not retryPending then
+                        if not c.disposable then return "Recovery complete. Manual control." end
+                        if departureAborted then return "Departure interrupted." end
+                        if not releaseDone then return "Recovered without release." end
+                        departureOrigin = s.pos
+                        enter("DEPART")
+                    elseif targetAvailable and s.speed >= c.minTurnSpeed then
                         retryPending, extendRange = false, targetDistance
                         approachSteering, holdApproachTrack = false, false
                         diveStartedAt, closestPrediction = nil, nil
@@ -1130,6 +1139,14 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             local quietRoll, slip, approachRudder
             if phase == "RECOVER" then
                 desiredTrack, desiredPitch, throttle = recoverTrack, c.recoveryPitch, 15
+            elseif phase == "DEPART" then
+                if length(s.pos.x-departureOrigin.x,s.pos.z-departureOrigin.z) >= 500 then
+                    return "Departure complete."
+                end
+                if now-phaseStartedAt >= 30000 then return "Departure timed out." end
+                desiredPitch = clamp((recoverHeight-s.pos.y)*altitudeGain-s.vel.y*0.6,-c.climbPitch,climbLimit)
+                bank = clamp(signedAngle(recoverTrack-s.track)*0.5,-c.bankTolerance,c.bankTolerance)
+                if s.speed >= 20 then slip = signedAngle(s.track-s.yaw) end
             elseif not targetAvailable and phase ~= "DIVE" then
                 approachRudder = 0
                 holdApproachTrack, turnState = false, {}
@@ -1418,6 +1435,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         dryRun = production.dryRun == true
         c.dryRun, c.releaseEnabled = dryRun, not dryRun
         c.freshPaste = not production.existing
+        c.disposable = c.freshPaste and (not dryRun or production.testDeparture == true)
         if c.freshPaste then c.approachHeading = production.heading end
     end
     if mode == "climb" then return climbFromAir(c) end
