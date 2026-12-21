@@ -162,7 +162,7 @@ local function testClimbLink()
 end
 testClimbLink()
 
-local function runDispatcher(mode)
+local function runDispatcher(mode,targetOnly)
     local testFlight = mode == "spawn-test"
     local env = setmetatable({}, {__index=_G})
     local time,placed,teleported,announced,removed = 1000,false,false,false,0
@@ -170,13 +170,15 @@ local function runDispatcher(mode)
     local storage,files,tickets = {},{},{}
     local scores = {f6f_spy=1}
     local selected = mode == "existing" and "101" or "102"
-    local shipPos
+    local shipPos,visibleAt,receiptAt
     local radio = {
         scanForPlayers=function() return {{nickname="Tester"}} end,
-        scanForShips=function() return shipPos and {{id=selected,pos=shipPos}} or {} end,
+        scanForShips=function()
+            return shipPos and time>=visibleAt and {{id=selected,pos=shipPos}} or {}
+        end,
     }
     env.print = function(message)
-        if testFlight and message:find("held for manual positioning",1,true) then announced=true end
+        if testFlight and message:find("received target",1,true) then announced=true end
     end
     -- ComputerCraft allows yielding through pcall. The desktop Lua 5.1 VM does not.
     env.pcall = function(fn,...) return true,fn(...) end
@@ -193,7 +195,7 @@ local function runDispatcher(mode)
         end,
     }
     env.shell = {getRunningProgram=function() return "f6fDispatch.lua" end}
-    env.peripheral = {find=function() if mode ~= "existing" then return radio end end}
+    env.peripheral = {find=function() if mode ~= "existing" and not targetOnly then return radio end end}
     env.loadfile = function(name)
         return setfenv(assert(loadfile(name)),env)
     end
@@ -202,7 +204,7 @@ local function runDispatcher(mode)
     env.commands = {
         getBlockPosition=function() return 0,10,0 end,
         getBlockInfo=function(x,y,z)
-            assert(testFlight and x==0 and y==20 and z==0)
+            assert(testFlight and not targetOnly and x==0 and y==20 and z==0)
             return {name="minecraft:air"}
         end,
         getBlockInfos=function(_,y,_,_,top)
@@ -235,16 +237,19 @@ local function runDispatcher(mode)
             if command:match("^tellraw Tester Recovered") then announced=true; return true end
             local action,position=command:match("^forceload (%w+) (.+)$")
             assert(not action or mode ~= "existing","Existing mode issued a chunk ticket command")
+            assert(not action or not targetOnly,"Target-only test issued a chunk ticket command")
             if action=="query" then return tickets[position] == true end
             if action=="add" then tickets[position]=true; return true end
             if action=="remove" then tickets[position]=nil; removed=removed+1; return true end
             if command:match("^vmod schem") then
+                assert(not targetOnly,"Target-only test called VMod")
                 assert(mode ~= "existing","Existing mode called VMod")
                 local x,y,z=command:match("^vmod schem place (%-?%d+) (%d+) (%-?%d+)")
                 if x then
                     assert(tonumber(y)==(testFlight and 20 or 150))
                     assert(not placed,"Duplicate placement")
                     placed,shipPos=true,{x=tonumber(x),y=tonumber(y),z=tonumber(z)}
+                    visibleAt=time+(testFlight and 20000 or 0)
                 end
                 return false -- VMod return value is not a placement acknowledgement.
             end
@@ -255,8 +260,9 @@ local function runDispatcher(mode)
                 return true
             end
             if command:match("^vs set%-static") then
+                assert(not targetOnly,"Target-only test changed the ship hold")
                 assert(mode ~= "existing","Existing mode changed the ship hold")
-                assert(not testFlight or command:match(" true$"),"Spawn test released the ship hold")
+                assert(not testFlight or command=="vs set-static @v[id="..selected..",limit=1] true")
             end
             local field,value=command:match("^data modify storage f6f:coordinate_service ([%w_.]+) set value '(.+)'$")
             if field then
@@ -275,6 +281,7 @@ local function runDispatcher(mode)
                         assert(mode ~= "existing","Existing mode requested launch preparation")
                         storage[status]=testFlight and request.."|target_received|4714.5|18|5925.5"
                             or request.."|ready|"..time
+                        if testFlight then receiptAt=time+60000 end
                     end
                     if value:find("|launch|",1,true) then
                         assert(not testFlight,"Spawn test issued a launch assignment")
@@ -286,6 +293,7 @@ local function runDispatcher(mode)
             end
             field=command:match("^data get storage f6f:coordinate_service ([%w_.]+)$")
             assert(field ~= "ships.s101.position","Existing mode looked up a position")
+            if testFlight and field and field:match("status$") and receiptAt and time<receiptAt then return false end
             if field then return storage[field] ~= nil,{"value: '"..(storage[field] or "").."'"} end
             field=command:match("^data remove storage f6f:coordinate_service ([%w_.]+)$")
             if field then storage[field]=nil; return true end
@@ -295,7 +303,7 @@ local function runDispatcher(mode)
     env.parallel = {waitForAny=function(...)
         local threads={}
         for _,fn in ipairs({...}) do threads[#threads+1]={coroutine.create(fn),time} end
-        for _=1,400 do
+        for _=1,testFlight and 1200 or 400 do
             for _,thread in ipairs(threads) do
                 if time>=thread[2] then
                     local ok,delay=coroutine.resume(thread[1])
@@ -315,14 +323,15 @@ local function runDispatcher(mode)
         :gsub("validatedSchematic = false","validatedSchematic = true",1)
     local dispatcher = setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)
     if testFlight then
-        env.parallel.waitForAny(function() dispatcher(mode,"flight") end)
+        env.parallel.waitForAny(function() dispatcher(mode,targetOnly and "target" or "flight",selected) end)
         assert(rayReads==0 and chunkChecks==0)
     else
         dispatcher(mode,selected)
         assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
     end
-    assert(announced and teleported == (mode ~= "existing" and not testFlight) and ((mode=="existing") ~= placed)
-        and not next(tickets) and (mode=="existing" or removed>0),
+    assert(announced and teleported == (mode ~= "existing" and not testFlight)
+        and placed == (mode~="existing" and not targetOnly)
+        and not next(tickets) and (mode=="existing" or targetOnly or removed>0),
         ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
             tostring(mode),tostring(placed),tostring(teleported),tostring(announced),removed))
 end
@@ -330,4 +339,5 @@ end
 runDispatcher()
 runDispatcher("existing")
 runDispatcher("spawn-test")
+runDispatcher("spawn-test",true)
 print("F6F mocked dispatcher spawned, existing, and spawn-test target handoff workflows passed")

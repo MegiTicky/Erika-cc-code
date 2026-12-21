@@ -12,12 +12,14 @@ local cfg = {
     validatedSchematic = true,
 }
 
-local mode, argument = ...
+local mode, argument, shipArgument = ...
 local root = fs.getDir(shell.getRunningProgram())
 local service = assert(loadfile(fs.combine(root,"f6fService.lua")))()
 local existing = mode == "existing" and service.id(argument)
-assert(mode ~= "spawn-test" or not argument or argument == "flight","Usage: f6fDispatch spawn-test [flight]")
-local testFlight = mode == "spawn-test" and argument == "flight"
+local testShip = mode == "spawn-test" and argument == "target" and service.id(shipArgument)
+assert(mode ~= "spawn-test" or not argument or argument == "flight" or testShip,
+    "Usage: f6fDispatch spawn-test [flight | target <ship-id>]")
+local testFlight = mode == "spawn-test" and (argument == "flight" or testShip)
 assert(not mode or mode == "validate" or mode == "spawn-test" or existing,
     "Usage: f6fDispatch [validate | spawn-test [flight] | existing <ship-id>]")
 assert(commands,"Run on the ground Command Computer")
@@ -243,18 +245,22 @@ local function placement()
     local candidates = nearby(p.x,p.z,48)
     for id in pairs(job.baseline or {}) do candidates[id] = nil end
     local id,pos = next(candidates)
-    if id and not next(candidates,id) and math.abs(pos.y-p.y) <= 24
-        and run("vs set-static "..job.id.." true") then
-        job.ship = id
-        if job.testFlight then
-            job.bootUntil = service.now()+45000
-            print(("Radar confirmed ship %s. Waiting for both ROMs."):format(id))
+    if id and not next(candidates,id) and math.abs(pos.y-p.y) <= 24 then
+        local selector = job.testFlight and "@v[id="..id..",limit=1]" or job.id
+        if run("vs set-static "..selector.." true") then
+            job.ship = id
+            if job.testFlight then
+                print(("Radar confirmed ship %s. Waiting for target receipt."):format(id))
+            end
+            setPhase("booting")
+            assign("prepare")
+            return
         end
-        setPhase("booting")
-        assign("prepare")
-    elseif service.now() > job.placeUntil then
-        finish("VMod paste could not be confirmed and held")
+        if service.now() > job.placeUntil then
+            return finish("Radar saw ship "..id..", but the static hold failed. Use spawn-test target "..id..".")
+        end
     end
+    if service.now() > job.placeUntil then finish("Radar did not confirm a single new ship near the paste point") end
 end
 
 local function launch(status)
@@ -285,7 +291,12 @@ local function worker()
         end
         return
     end
-    if now > job.expiry then return finish("F6F request expired. Check the aircraft in game.") end
+    if now > job.expiry then
+        if job.testFlight and job.ship then
+            return finish("No target acknowledgement. Retry with spawn-test target "..job.ship..".")
+        end
+        return finish("F6F request expired. Check the aircraft in game.")
+    end
     if job.phase == "accepted" then return prepare() end
     if job.phase == "placing" then return placement() end
     local status = service.get("ships.s"..job.ship..".status")
@@ -301,18 +312,18 @@ local function worker()
         return
     end
     if job.phase == "booting" then
-        if job.bootUntil and now > job.bootUntil then
-            return finish("Onboard ROMs did not report ready. Check both aircraft terminals.")
-        end
         -- VMod can unfreeze after placement, so reassert the hold during boot.
-        assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
+        if not job.targetOnly then
+            assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
+        end
         local pending = service.get("ships.s"..job.ship..".assignment")
         if not pending or pending[2] ~= job.id then assign("prepare") end
         if job.testFlight then
             if status and status[2] == "target_received" then
                 job.success = true
-                return finish(("Ship %s received target %s and is held for manual positioning."):format(
-                    job.ship,table.concat(status,", ",3)))
+                local positionStatus = job.targetOnly and "." or " and is held for manual positioning."
+                return finish(("Ship %s received target %s%s"):format(
+                    job.ship,table.concat(status,", ",3),positionStatus))
             end
             return
         end
@@ -340,30 +351,40 @@ local function worker()
 end
 
 if testFlight then
-    assert(radar,"Connect an sp_radar to confirm the test paste")
+    assert(testShip or radar,"Connect an sp_radar to confirm the test paste")
     assert(not job or job.testFlight,"Wait for the active F6F request to finish")
+    assert(not testShip or not job or job.ship == testShip,"A different test is still pending")
     if not job then
-        local x,y,z = testPosition()
         local flightConfig = assert(loadfile(fs.combine(root,"autoPilotF6F.config.lua")))()
         local target = {x=flightConfig.targetX+0.5,y=flightConfig.targetY+1,z=flightConfig.targetZ+0.5}
-        local heading = service.heading(target.x-x,target.z-z)
-        local yawOffset = cfg.pasteYawOffset or 0
         local now = service.now()
-        job = {id=("f6f_%d"):format(now),target=target,heading=heading,chunks={},phase="accepted",
-            expiry=now+240000,testFlight=true,spawn={x=x,y=y,z=z}}
-        save()
-        local ok,err = pcall(function()
-            leaseAround(x,z)
-            sleep(0.5)
-            job.baseline = nearby(x,z,48)
-            job.placeUntil = service.now()+12000
-            setPhase("placing")
-            print(("Test paste %s at %d %d %d; target %.1f %.1f %.1f"):format(
-                job.id,x,y,z,target.x,target.y,target.z))
-            showFeedback("vmod schem load-from-sever "..cfg.schematic)
-            showFeedback(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(x,y,z,-heading+yawOffset,job.id))
-        end)
-        if not ok then finish(tostring(err)) end
+        if testShip then
+            local pending = service.assignment(service.get("ships.s"..testShip..".assignment"),now)
+            assert(not pending,"Ship already has a pending assignment")
+            job = {id=("f6f_%d"):format(now),target=target,heading=0,chunks={},phase="booting",
+                expiry=now+240000,testFlight=true,targetOnly=true,ship=testShip}
+            save()
+            print(("Waiting for ship %s to acknowledge target %.1f %.1f %.1f"):format(testShip,target.x,target.y,target.z))
+        else
+            local x,y,z = testPosition()
+            local heading = service.heading(target.x-x,target.z-z)
+            local yawOffset = cfg.pasteYawOffset or 0
+            job = {id=("f6f_%d"):format(now),target=target,heading=heading,chunks={},phase="accepted",
+                expiry=now+240000,testFlight=true,spawn={x=x,y=y,z=z}}
+            save()
+            local ok,err = pcall(function()
+                leaseAround(x,z)
+                sleep(0.5)
+                job.baseline = nearby(x,z,48)
+                job.placeUntil = service.now()+60000
+                setPhase("placing")
+                print(("Test paste %s at %d %d %d; target %.1f %.1f %.1f"):format(
+                    job.id,x,y,z,target.x,target.y,target.z))
+                showFeedback("vmod schem load-from-sever "..cfg.schematic)
+                showFeedback(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(x,y,z,-heading+yawOffset,job.id))
+            end)
+            if not ok then finish(tostring(err)) end
+        end
     elseif job.phase == "accepted" then
         finish("Interrupted test preparation. Run spawn-test flight again.")
     end
