@@ -163,6 +163,7 @@ end
 testClimbLink()
 
 local function runDispatcher(mode)
+    local testFlight = mode == "spawn-test"
     local env = setmetatable({}, {__index=_G})
     local time,placed,teleported,announced,removed = 1000,false,false,false,0
     local rayReads, chunkChecks = 0,0
@@ -174,7 +175,9 @@ local function runDispatcher(mode)
         scanForPlayers=function() return {{nickname="Tester"}} end,
         scanForShips=function() return shipPos and {{id=selected,pos=shipPos}} or {} end,
     }
-    env.print = function() end
+    env.print = function(message)
+        if testFlight and message:find("Recovered. Manual control.",1,true) then announced=true end
+    end
     -- ComputerCraft allows yielding through pcall. The desktop Lua 5.1 VM does not.
     env.pcall = function(fn,...) return true,fn(...) end
     env.os = {epoch=function() return time end}
@@ -198,6 +201,10 @@ local function runDispatcher(mode)
         serializeJSON=function(value) return value.text or value[1].text end}
     env.commands = {
         getBlockPosition=function() return 0,10,0 end,
+        getBlockInfo=function(x,y,z)
+            assert(testFlight and x==0 and y==20 and z==0)
+            return {name="minecraft:air"}
+        end,
         getBlockInfos=function(_,y,_,_,top)
             if top-y == 3 then
                 rayReads = rayReads+1
@@ -234,7 +241,7 @@ local function runDispatcher(mode)
                 assert(mode ~= "existing","Existing mode called VMod")
                 local x,y,z=command:match("^vmod schem place (%-?%d+) (%d+) (%-?%d+)")
                 if x then
-                    assert(tonumber(y)==150)
+                    assert(tonumber(y)==(testFlight and 20 or 150))
                     assert(not placed,"Duplicate placement")
                     placed,shipPos=true,{x=tonumber(x),y=tonumber(y),z=tonumber(z)}
                 end
@@ -242,6 +249,7 @@ local function runDispatcher(mode)
             end
             if command:match("^vs teleport") then
                 assert(mode ~= "existing","Existing mode teleported the aircraft")
+                if testFlight then assert(command:find(" 0 150 0 ",1,true)) end
                 teleported=true
                 return true
             end
@@ -251,6 +259,13 @@ local function runDispatcher(mode)
                 storage[field]=value
                 local request=value:match("^1|([^|]+)")
                 if field:match("assignment$") then
+                    if testFlight then
+                        local decoded = assert(service.assignment({value:match(
+                            "^(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)$")},time))
+                        assert(decoded.dryRun and not decoded.existing)
+                        assert(decoded.coordinate.x==4714.5 and decoded.coordinate.y==18
+                            and decoded.coordinate.z==5925.5)
+                    end
                     local status="ships.s"..selected..".status"
                     if value:find("|prepare|",1,true) then
                         assert(mode ~= "existing","Existing mode requested launch preparation")
@@ -292,8 +307,14 @@ local function runDispatcher(mode)
     source = source:gsub("area = {[^}]+}", "area = {minX=-1500,maxX=1500,minZ=-1500,maxZ=1500}",1)
         :gsub("pasteYawOffset = nil","pasteYawOffset = 0",1)
         :gsub("validatedSchematic = false","validatedSchematic = true",1)
-    setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)(mode,selected)
-    assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
+    local dispatcher = setfenv(assert(loadstring(source,"@f6fDispatch.lua")),env)
+    if testFlight then
+        env.parallel.waitForAny(function() dispatcher(mode,"flight") end)
+        assert(rayReads==0 and chunkChecks==0)
+    else
+        dispatcher(mode,selected)
+        assert(rayReads == 3 and chunkChecks == 1,"Designation did not batch reads or reuse its chunk check")
+    end
     assert(announced and teleported == (mode ~= "existing") and ((mode=="existing") ~= placed)
         and not next(tickets) and (mode=="existing" or removed>0),
         ("Dispatcher incomplete (%s): placed=%s, launched=%s, reported=%s, removed=%d"):format(
@@ -302,4 +323,5 @@ end
 
 runDispatcher()
 runDispatcher("existing")
-print("F6F mocked dispatcher spawned and existing aircraft workflows passed")
+runDispatcher("spawn-test")
+print("F6F mocked dispatcher spawned, existing, and spawn-test flight workflows passed")

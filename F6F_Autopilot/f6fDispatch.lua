@@ -16,7 +16,10 @@ local mode, argument = ...
 local root = fs.getDir(shell.getRunningProgram())
 local service = assert(loadfile(fs.combine(root,"f6fService.lua")))()
 local existing = mode == "existing" and service.id(argument)
-assert(not mode or mode == "validate" or existing,"Usage: f6fDispatch [validate | existing <ship-id>]")
+assert(mode ~= "spawn-test" or not argument or argument == "flight","Usage: f6fDispatch spawn-test [flight]")
+local testFlight = mode == "spawn-test" and argument == "flight"
+assert(not mode or mode == "validate" or mode == "spawn-test" or existing,
+    "Usage: f6fDispatch [validate | spawn-test [flight] | existing <ship-id>]")
 assert(commands,"Run on the ground Command Computer")
 assert(cfg.dimension:match("^[%w_.-]+:[%w_./-]+$") and cfg.schematic:match("^[%w_.%-]+%.vschem$"),
     "Invalid dimension or server schematic name")
@@ -121,6 +124,46 @@ local function nearby(x,z,distance)
     return result
 end
 
+local function testPosition()
+    local x,y,z = commands.getBlockPosition()
+    y = y+10
+    local block = commands.getBlockInfo(x,y,z,cfg.dimension)
+    assert(block and (block.name == "minecraft:air" or block.name == "minecraft:cave_air"
+        or block.name == "minecraft:void_air"),"Clear the block 10 above the computer before testing")
+    return x,y,z
+end
+
+local function showFeedback(command)
+    local ok,lines = run(command)
+    for _,line in ipairs(lines or {}) do print(line) end
+    return ok
+end
+
+if mode == "spawn-test" and not testFlight then
+    assert(not job,"Wait for the active F6F request to finish")
+    assert(radar,"Connect an sp_radar to confirm the test paste")
+    local x,y,z = testPosition()
+    local baseline = nearby(x,z,48)
+    local name = "f6f_test_"..service.now()
+    print(("Test paste %s at %d %d %d"):format(name,x,y,z))
+    showFeedback("vmod schem load-from-sever "..cfg.schematic)
+    showFeedback(("vmod schem place %d %d %d (0 0 0) %s"):format(x,y,z,name))
+    local deadline = service.now()+12000
+    repeat
+        sleep(0.25)
+        local candidates = nearby(x,z,48)
+        for id in pairs(baseline) do candidates[id] = nil end
+        local id,pos = next(candidates)
+        if id and not next(candidates,id) and math.abs(pos.y-y) <= 24 then
+            showFeedback("vs set-static "..name.." true")
+            print(("Radar confirmed ship %s at %.1f %.1f %.1f"):format(id,pos.x,pos.y,pos.z))
+            return
+        end
+    until service.now() >= deadline
+    print("Radar did not confirm a single new ship. Check the command output above.")
+    return
+end
+
 local function reportedPosition(id)
     local fields = service.get("ships.s"..id..".position")
     if not fields or #fields ~= 4 then return end
@@ -150,7 +193,7 @@ local function assign(phase)
     local target = job.target
     service.set("ships.s"..job.ship..".assignment",service.version,job.id,job.expiry,
         ("%.5f"):format(target.x),("%.5f"):format(target.y),("%.5f"):format(target.z),
-        ("%.5f"):format(job.heading),phase,job.existing and "existing" or "pasted")
+        ("%.5f"):format(job.heading),phase,job.testFlight and "test" or job.existing and "existing" or "pasted")
 end
 
 local function finish(reason)
@@ -198,6 +241,10 @@ local function placement()
     if id and not next(candidates,id) and math.abs(pos.y-p.y) <= 24
         and run("vs set-static "..job.id.." true") then
         job.ship = id
+        if job.testFlight then
+            job.bootUntil = service.now()+45000
+            print(("Radar confirmed ship %s. Waiting for both ROMs."):format(id))
+        end
         setPhase("booting")
         assign("prepare")
     elseif service.now() > job.placeUntil then
@@ -210,11 +257,13 @@ local function launch(status)
         not service.number(tonumber(status[3]),service.now()-1500,service.now()) then return end
     local p = job.spawn
     local yaw = math.rad(job.heading)
+    local launchY = job.launchY or p.y
+    if job.testFlight then print(("Launching dry run at %d %d %d"):format(p.x,launchY,p.z)) end
     setPhase("launching")
     local selector = "@v[id="..job.ship..",limit=1]"
     assert(run("vs set-static "..selector.." false"),"Could not release static hold")
     assert(run(("vs teleport %s %d %d %d (0 %.3f 0) (%.5f 0 %.5f)"):format(
-        selector,p.x,p.y,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
+        selector,p.x,launchY,p.z,-job.heading+cfg.teleportEulerOffset,-math.sin(yaw)*cfg.launchSpeed,
         math.cos(yaw)*cfg.launchSpeed)), "Could not set airborne launch velocity")
     assign("launch")
     setPhase("in_flight")
@@ -249,6 +298,9 @@ local function worker()
         return
     end
     if job.phase == "booting" then
+        if job.bootUntil and now > job.bootUntil then
+            return finish("Onboard ROMs did not report ready. Check both aircraft terminals.")
+        end
         -- VMod can unfreeze after placement, so reassert the hold during boot.
         assert(run("vs set-static @v[id="..job.ship..",limit=1] true"),"Could not maintain static hold")
         local pending = service.get("ships.s"..job.ship..".assignment")
@@ -274,6 +326,48 @@ local function worker()
         setPhase("airborne")
         tell(job.player,{text="F6F airborne.",color="green"})
     end
+end
+
+if testFlight then
+    assert(radar,"Connect an sp_radar to confirm the test paste")
+    assert(not job or job.testFlight,"Wait for the active F6F request to finish")
+    if not job then
+        local x,y,z = testPosition()
+        local flightConfig = assert(loadfile(fs.combine(root,"autoPilotF6F.config.lua")))()
+        local target = {x=flightConfig.targetX+0.5,y=flightConfig.targetY+1,z=flightConfig.targetZ+0.5}
+        local heading = service.heading(target.x-x,target.z-z)
+        local yawOffset = cfg.pasteYawOffset or 0
+        local launchY = math.max(y,cfg.spawnY,
+            math.floor(flightConfig.targetY+flightConfig.aircraftDepth+flightConfig.flatMinimumAboveTarget)+1)
+        local now = service.now()
+        job = {id=("f6f_%d"):format(now),target=target,heading=heading,chunks={},phase="accepted",
+            expiry=now+240000,testFlight=true,spawn={x=x,y=y,z=z},launchY=launchY}
+        save()
+        local ok,err = pcall(function()
+            leaseAround(x,z)
+            sleep(0.5)
+            assert(spawnClear(x,launchY,z),"Launch volume blocked at Y "..launchY)
+            job.baseline = nearby(x,z,48)
+            job.placeUntil = service.now()+12000
+            setPhase("placing")
+            print(("Test paste %s at %d %d %d; dry-run waypoint %.1f %.1f %.1f"):format(
+                job.id,x,y,z,target.x,target.y,target.z))
+            showFeedback("vmod schem load-from-sever "..cfg.schematic)
+            showFeedback(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(x,y,z,-heading+yawOffset,job.id))
+        end)
+        if not ok then finish(tostring(err)) end
+    elseif job.phase == "accepted" then
+        finish("Interrupted test preparation. Run spawn-test flight again.")
+    end
+    while job do
+        local ok,err = pcall(worker)
+        if not ok then
+            print(tostring(err))
+            if job.phase ~= "cleanup" then finish("Test flight stopped. Review the dispatcher terminal.") end
+        end
+        sleep(0.2)
+    end
+    return
 end
 
 local function hitBy(player)

@@ -1428,7 +1428,8 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.coordinate = point
         c.targetX, c.targetY, c.targetZ = math.floor(point.x), point.y-1, math.floor(point.z)
         c.flightOnly, c.flatTerrainMode = true, true
-        c.dryRun, c.releaseEnabled, dryRun = false, true, false
+        dryRun = production.dryRun == true
+        c.dryRun, c.releaseEnabled = dryRun, not dryRun
         if not production.existing then c.approachHeading = production.heading end
     end
     if mode == "climb" then return climbFromAir(c) end
