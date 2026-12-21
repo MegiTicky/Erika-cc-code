@@ -161,11 +161,13 @@ local function runMain()
         while true do
             if pair() then
                 status("Tail paired. On standby for coordinate request.")
+                local name = ship.getName()
+                if type(name) == "string" then service.reportTestPaste(name,id) end
                 local request = service.assignment(service.get(owned..".assignment"),service.now())
                 local previous = service.get(owned..".status")
                 local ready = request and (request.dryRun and request.phase == "prepare"
                     or request.existing and request.phase == "launch"
-                    or not request.existing and request.phase == "prepare" and ship.getName() == request.id)
+                    or not request.existing and request.phase == "prepare" and name == request.id)
                 if ready and request.dryRun then
                     if not previous or previous[1] ~= request.id or previous[2] ~= "target_received" then
                         local target = request.coordinate

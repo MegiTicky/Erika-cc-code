@@ -98,7 +98,7 @@ local function testClimbLink()
     end
     local function environment(role)
         local env = setmetatable({}, {__index=_G})
-        env.ship = {getId=function() return 13 end}
+        env.ship = {getId=function() return 13 end,getName=function() return "f6f_456-2" end}
         env.fs = {getDir=function() return "" end,combine=function(_,name) return name end}
         env.shell = {getRunningProgram=function() return "f6fRom.lua" end}
         env.os = {epoch=function() return now end,startTimer=function() return 1 end,
@@ -125,7 +125,16 @@ local function testClimbLink()
         assert(coroutine.resume(radio))
         loop()
     end}
+    local registered = false
     main.commands = {exec=function(command)
+        if command == "data get storage f6f:coordinate_service testPastes.f6f_456.expiry" then
+            return true,{'value: "60000"'}
+        end
+        if command:match("^execute if data storage") then
+            assert(lastAck > 0,"Registration must follow tail acknowledgement")
+            assert(command == "execute if data storage f6f:coordinate_service testPastes.f6f_456.expiry run data modify storage f6f:coordinate_service testPastes.f6f_456.roms.s13 set value 'f6f_456-2'")
+            registered=true
+        end
         if command:find(".assignment",1,true) then
             return true,{'data "1|f6f_13|60000|4700|18|5609|0|launch|existing"'}
         end
@@ -158,11 +167,11 @@ local function testClimbLink()
     local mission = coroutine.create(function() main.loadfile("f6fRom.lua")("main","test") end)
     local ok,err = coroutine.resume(mission)
     assert(ok,err)
-    assert(checked)
+    assert(registered and checked)
 end
 testClimbLink()
 
-local function runDispatcher(mode,targetOnly)
+local function runDispatcher(mode,targetOnly,scenario)
     local testFlight = mode == "spawn-test"
     local env = setmetatable({}, {__index=_G})
     local time,placed,teleported,announced,removed = 1000,false,false,false,0
@@ -170,15 +179,21 @@ local function runDispatcher(mode,targetOnly)
     local storage,files,tickets = {},{},{}
     local scores = {f6f_spy=1}
     local selected = mode == "existing" and "101" or "102"
-    local shipPos,visibleAt,receiptAt
+    local shipPos,visibleAt,receiptAt,pasteName
+    local islandIds = {"100","101","102"}
     local radio = {
         scanForPlayers=function() return {{nickname="Tester"}} end,
         scanForShips=function()
+            assert(not testFlight,"The fresh paste test must work without radar scans")
             return shipPos and time>=visibleAt and {{id=selected,pos=shipPos}} or {}
         end,
     }
     env.print = function(message)
-        if testFlight and message:find("received target",1,true) then announced=true end
+        if testFlight then
+            local outcome = scenario == "duplicate" and "Multiple main ROMs registered"
+                or scenario == "timeout" and "No paired main ROM registered" or "received target"
+            if message:find(outcome,1,true) then announced=true end
+        end
     end
     -- ComputerCraft allows yielding through pcall. The desktop Lua 5.1 VM does not.
     env.pcall = function(fn,...) return true,fn(...) end
@@ -195,7 +210,7 @@ local function runDispatcher(mode,targetOnly)
         end,
     }
     env.shell = {getRunningProgram=function() return "f6fDispatch.lua" end}
-    env.peripheral = {find=function() if mode ~= "existing" and not targetOnly then return radio end end}
+    env.peripheral = {find=function() if mode ~= "existing" and not testFlight then return radio end end}
     env.loadfile = function(name)
         return setfenv(assert(loadfile(name)),env)
     end
@@ -249,7 +264,11 @@ local function runDispatcher(mode,targetOnly)
                     assert(tonumber(y)==(testFlight and 20 or 150))
                     assert(not placed,"Duplicate placement")
                     placed,shipPos=true,{x=tonumber(x),y=tonumber(y),z=tonumber(z)}
-                    visibleAt=time+(testFlight and 20000 or 0)
+                    visibleAt=time+(testFlight and 70000 or 0)
+                    if testFlight then
+                        pasteName = assert(command:match("(f6f_%d+%-)$"))
+                        assert(storage["testPastes."..pasteName:sub(1,-2)..".expiry"])
+                    end
                 end
                 return false -- VMod return value is not a placement acknowledgement.
             end
@@ -270,6 +289,8 @@ local function runDispatcher(mode,targetOnly)
                 local request=value:match("^1|([^|]+)")
                 if field:match("assignment$") then
                     if testFlight then
+                        assert(not scenario and field=="ships.s"..selected..".assignment",
+                            "Target was delivered to the wrong island or during a failed test")
                         local decoded = assert(service.assignment({value:match(
                             "^(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)|(.-)$")},time))
                         assert(decoded.dryRun and not decoded.existing)
@@ -293,6 +314,14 @@ local function runDispatcher(mode,targetOnly)
             end
             field=command:match("^data get storage f6f:coordinate_service ([%w_.]+)$")
             assert(field ~= "ships.s101.position","Existing mode looked up a position")
+            if field and field:match("^testPastes%.f6f_%d+%.roms$") then
+                if not pasteName or time<visibleAt or scenario=="timeout" then return false end
+                local report = ('s%s: "%s2"'):format(islandIds[3],pasteName)
+                if scenario=="duplicate" and time>=visibleAt+500 then
+                    report = report..(", s%s: '%s0'"):format(islandIds[1],pasteName)
+                end
+                return true,{"Storage f6f:coordinate_service has the following contents: {"..report.."}"}
+            end
             if testFlight and field and field:match("status$") and receiptAt and time<receiptAt then return false end
             if field then return storage[field] ~= nil,{"value: '"..(storage[field] or "").."'"} end
             field=command:match("^data remove storage f6f:coordinate_service ([%w_.]+)$")
@@ -303,7 +332,7 @@ local function runDispatcher(mode,targetOnly)
     env.parallel = {waitForAny=function(...)
         local threads={}
         for _,fn in ipairs({...}) do threads[#threads+1]={coroutine.create(fn),time} end
-        for _=1,testFlight and 1200 or 400 do
+        for _=1,testFlight and 2500 or 400 do
             for _,thread in ipairs(threads) do
                 if time>=thread[2] then
                     local ok,delay=coroutine.resume(thread[1])
@@ -340,4 +369,6 @@ runDispatcher()
 runDispatcher("existing")
 runDispatcher("spawn-test")
 runDispatcher("spawn-test",true)
+runDispatcher("spawn-test",false,"duplicate")
+runDispatcher("spawn-test",false,"timeout")
 print("F6F mocked dispatcher spawned, existing, and spawn-test target handoff workflows passed")

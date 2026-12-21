@@ -75,6 +75,28 @@ function service.get(path)
     return fields
 end
 
+function service.reportTestPaste(name, shipId)
+    local request = name:match("^(f6f_%d+)%-%d*$")
+    if not request then return end
+    local path = "testPastes."..request
+    local expiry = service.get(path..".expiry")
+    local now = service.now()
+    if not expiry or not service.number(tonumber(expiry[1]),now,now+300000) then return end
+    -- Keep late reports from recreating storage after the dispatcher cleans up.
+    commands.exec(("execute if data storage %s %s.expiry run data modify storage %s %s.roms.s%s set value '%s'")
+        :format(service.storage,path,service.storage,path,shipId,name))
+end
+
+function service.testPasteShips(request)
+    local ok,lines = commands.exec(("data get storage %s testPastes.%s.roms"):format(service.storage,request))
+    if not ok then return {} end
+    local ships = {}
+    for shipId,name in table.concat(lines," "):gmatch("s(%d+):%s*['\"]([%w_-]+)['\"]") do
+        if name:match("^"..request.."%-%d*$") then ships[shipId] = name end
+    end
+    return ships
+end
+
 function service.assignment(fields, now)
     if not fields or #fields ~= 9 or tonumber(fields[1]) ~= service.version then return end
     local expiry, x, y, z, heading = tonumber(fields[3]), tonumber(fields[4]), tonumber(fields[5]),
