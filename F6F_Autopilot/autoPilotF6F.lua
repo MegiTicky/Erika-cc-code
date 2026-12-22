@@ -1224,7 +1224,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                         if impactSteeringError then
                             -- Roll level ahead of the pullout floor to give the
                             -- measured bank time to settle inside the release limit.
-                            local authority = clamp((s.pos.y-dropFloor-5)/20,0,1)
+                            local authority = clamp((s.pos.y-dropFloor-5)/20,0.35,1)
                             -- Keep the radar bearing correction as the primary
                             -- alignment term. The impact estimate is an extra
                             -- bounded lead term, not a replacement for bearing.
