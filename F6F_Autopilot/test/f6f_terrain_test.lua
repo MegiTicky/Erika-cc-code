@@ -324,10 +324,17 @@ for _, level in ipairs({false,true}) do
     api.flight(c2,directRoute,{},nil,157,scanState,false,rudderLink,true,function(index,phase,_,data)
         if data then samples[index]={phase=phase,data=data} end
     end)
-    assert(math.abs(samples[2].data.bank-2.05*0.75)<0.001)
+    local gain=level and 0.75 or 1.5
+    assert(math.abs(samples[2].data.bank-2.05*gain)<0.001)
     assert(math.abs(samples[2].data.rudder-2.05*0.25)<0.001)
-    assert(samples[3].data.bank==0 and samples[3].data.rudder==0 and samples[3].data.left>0)
-    assert(samples[4].data.bank==0 and samples[4].data.rudder==0)
+    if level then
+        assert(samples[3].data.bank==0 and samples[3].data.rudder==0 and samples[3].data.left>0)
+        assert(samples[4].data.bank==0 and samples[4].data.rudder==0)
+    else
+        assert(math.abs(samples[3].data.bank-2.05*gain)<0.001)
+        assert(math.abs(samples[3].data.rudder-2.05*0.25)<0.001)
+        assert(samples[4].data.bank>0 and samples[4].data.rudder>0)
+    end
     assert(samples[5].data.bank>0 and samples[5].data.rudder>0)
     assert(samples[6].phase=="TURN" and samples[6].data.bank==6 and samples[6].data.rudder==2)
     assert(samples[7].phase=="TURN" and samples[7].data.bank>6,

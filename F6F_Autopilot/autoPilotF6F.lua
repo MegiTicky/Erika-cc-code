@@ -1171,9 +1171,9 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 end
                 if approachSteering then
                     local reliableTrack = s.speed >= 20
-                    local fixedSteepApproach = radarTarget and radarTarget.fixed and not levelDrop
+                    local stationaryDive = smallBombDrop and not levelDrop and not moving
                     if reliableTrack and closingSpeed > 0 and targetDistance <= 200 and not moving
-                        and not fixedSteepApproach then
+                        and not stationaryDive then
                         holdApproachTrack = sidewaysOffset <= 8 or (holdApproachTrack and sidewaysOffset < 10)
                     else
                         holdApproachTrack = false
@@ -1181,7 +1181,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     approachRudder = 0
                     if moving and reliableTrack then
                         bank = clamp(steeringError*3,-20,20)*clearanceAuthority
-                    elseif fixedSteepApproach and reliableTrack then
+                    elseif stationaryDive and reliableTrack then
                         -- Keep closing the track error through dive entry.
                         bank = clamp(targetError*1.5,-6,6)*clearanceAuthority
                         approachRudder = clamp(targetError*0.25,-2,2)*clearanceAuthority
@@ -1527,6 +1527,9 @@ local function main(mode, side, dropProfile, diveStyle, extra)
     end
     if mode ~= "survey" then clearOutputs(c) end
     local link, log, closeLog, logStart
+    if smallBombDrop and not c.smallBombLevelDrop then
+        print("F6F approach steering: continuous correction for stationary dives.")
+    end
     local ok, message = pcall(function()
         if smallBombDrop then
             local requireLog = dryRun and not production
