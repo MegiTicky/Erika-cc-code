@@ -9,8 +9,6 @@ local RADAR_DIVE_OFFSET = 8
 local RADAR_MIN_ENTRY_RANGE = 160
 local RADAR_RETRY_RANGE = 355
 local RADAR_MAX_ATTEMPTS = 3
-local COURSE_REACQUIRE_ERROR = 20
-local TURN_REACQUIRE_ERROR = 6
 local RECOVERY_STOPPED_MS = 1000
 local AIR = { ["minecraft:air"] = true, ["minecraft:cave_air"] = true, ["minecraft:void_air"] = true }
 local AXES = { ["+x"] = {x=1,y=0,z=0}, ["-x"] = {x=-1,y=0,z=0},
@@ -403,9 +401,8 @@ local function verifyRack(c, rack)
     end
 end
 
-local function setControls(c, s, bank, pitch, throttle, pull, quietRoll, attitude)
+local function setControls(c, s, bank, pitch, throttle, pull, attitude)
     local rollOut = c.rollGain*(bank-s.roll) - c.rollDamping*s.rollRate
-    if quietRoll then rollOut = 0 end
     local pitchOut = c.pitchGain*(pitch-s.pitch) - c.pitchDamping*s.pitchRate + (pull or 0)
     if attitude then
         rollOut,pitchOut = attitude.aileron,attitude.elevator
@@ -468,49 +465,6 @@ local function remoteLink(id)
             if opened and rednet.isOpen("right") then rednet.close("right") end
         end,
     }
-end
-
--- The north test uses a fixed bearing. For a live waypoint, measure how fast the error closes.
-local function coordinatedBank(state, error, usingTrack, gap, s, maxBank, stationaryApproach)
-    local distance = math.abs(error)
-    if state.usingTrack ~= usingTrack then
-        state.previousError, state.errorRate, state.opposite = nil, 0, nil
-        state.driftDirection, state.driftTicks = nil, 0
-    end
-    if state.previousError and gap > 0 then
-        local rate = signedAngle(error-state.previousError)/gap
-        state.errorRate = state.errorRate + gap/(0.2+gap)*(rate-state.errorRate)
-    end
-    state.previousError, state.usingTrack = error, usingTrack
-    if distance < 170 then state.opposite = nil end
-    if distance >= 175 and not state.opposite then
-        state.opposite = (error == -180 or error > 0) and 1 or -1
-    end
-    local direction = error > 0 and 1 or -1
-    -- A brief drop in waypoint error can otherwise level the wings with 10 degrees still to go.
-    -- The F6F keeps turning while the wings level. On a stationary radar
-    -- approach allow extra time when the measured bank is still substantial.
-    local early = stationaryApproach and usingTrack and s.roll*direction > 12
-    local rollOut = distance <= (early and 8 or 4) and state.errorRate*error < 0
-        and math.abs(state.errorRate)*(early and 0.65 or 0.35) >= distance
-    if state.holding then
-        local wingsSettled = math.abs(s.roll) <= 3 and math.abs(s.rollRate) < 10
-        local driftingAway = distance >= TURN_REACQUIRE_ERROR and state.errorRate*error >= 0
-        if distance >= 2 and not rollOut and (wingsSettled or driftingAway) then
-            state.driftTicks = state.driftDirection == direction and state.driftTicks+1 or 1
-            state.driftDirection = direction
-            if state.driftTicks >= 3 then state.holding = false end
-        else
-            state.driftDirection, state.driftTicks = nil, 0
-        end
-    elseif distance <= 1 or rollOut then
-        state.holding = true
-        state.driftDirection, state.driftTicks = nil, 0
-    end
-    if state.holding then return 0, math.abs(s.roll) <= 1.5 and math.abs(s.rollRate) <= 5 end
-    -- Start at 16 degrees for fine corrections and build to 32 by 10 degrees off course.
-    local minimumBank = 16 + 16*clamp((distance-2)/8,0,1)
-    return (state.opposite or direction)*clamp(math.max(distance*1.15,minimumBank),0,maxBank), false
 end
 
 local function openDropLog(dryRun,requireLog)
@@ -652,8 +606,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local deckProfile = radarTarget and c.radarShipDecks and c.radarShipDecks[radarTarget.id]
     local approachAltitudeTolerance = levelDrop and 20 or c.altitudeTolerance
     local altitudeGain = radarTarget and 0.75 or (levelDrop and 0.55 or 0.35)
-    local approachSteering, passedCloseToTarget = false, false
-    local holdApproachTrack = false
+    local passedCloseToTarget = false
     local phase, totalTicks, stable = groundStart and "TAKEOFF" or "CLIMB", 0, 0
     local attempt, retryPending, extendRange = 1, false, nil
     local releaseTicks, releaseDone = 0, false
@@ -670,7 +623,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local flat = c.flatTerrainMode
     local flatFloor = flat and (c.targetY+c.flatMinimumAboveTarget+c.aircraftDepth)
     local clearedStart = not groundStart and not c.freshPaste
-    local turnState = {}
     local attitudeStep
     local shipMotion = {}
     local startedAt = os.epoch("utc")
@@ -771,7 +723,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 local lateral = (targetDX*shipMotion.vz-targetDZ*shipMotion.vx)/targetDistance
                 steeringError = signedAngle(targetError+math.deg(math.asin(clamp(lateral/s.speed,-0.5,0.5))))
             end
-            local sidewaysOffset = targetDistance*math.abs(math.sin(math.rad(targetError)))
             local closingSpeed = targetDistance > 0.01 and
                 (targetDX*s.vel.x+targetDZ*s.vel.z)/targetDistance or 0
             local relativeClosingSpeed = closingSpeed
@@ -779,7 +730,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 relativeClosingSpeed = closingSpeed-(targetDX*shipMotion.vx+targetDZ*shipMotion.vz)/targetDistance
             end
             local courseError = radarTarget and steeringError or targetError
-            local desiredTrack, desiredPitch, bank, pull = route.startTrack, 0, 0, 0
+            local desiredTrack, desiredPitch, bank = route.startTrack, 0, 0
             local climbLimit = c.climbPitch
             if radarTarget then
                 local authority = clamp((s.speed-c.rotationSpeed)/math.max(1,c.minTurnSpeed-c.rotationSpeed),0,1)
@@ -856,7 +807,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     if targetDistance >= RADAR_RETRY_RANGE and relativeClosingSpeed < 0 and s.speed >= c.minTurnSpeed
                         and targetDistance > extendRange then
                         attempt = attempt+1
-                        turnState = {}
                         enter("TURN")
                         desiredTrack = signedAngle(s.track+courseError)
                         desiredPitch = math.min(altitudePitch,dropClimbPitch)
@@ -876,7 +826,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 if phase == "TURN" and aligned then
                     enter("CRUISE")
                     stable=1
-                    approachSteering = smallBombDrop
                 elseif phase == "CRUISE" and targetAvailable and math.abs(courseError) > c.trackTolerance*(link and 1 or 2) then
                     enter("TURN")
                 end
@@ -1128,10 +1077,8 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                         enter("DEPART")
                     elseif targetAvailable and s.speed >= c.minTurnSpeed then
                         retryPending, extendRange = false, targetDistance
-                        approachSteering, holdApproachTrack = false, false
                         diveStartedAt, closestPrediction = nil, nil
                         previousPrediction, oldestPrediction, predictionHeight = nil, nil, nil
-                        turnState = {}
                         enter("EXTEND")
                     end
                 end
@@ -1145,7 +1092,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 end
                 if now-phaseStartedAt >= c.recoveryTimeout*1000 then return "Recovery timed out. Manual control." end
             end
-            local quietRoll, slip, approachRudder
+            local surfaces, slip, approachRudder, pull
             if phase == "RECOVER" then
                 desiredTrack, desiredPitch, throttle = recoverTrack, c.recoveryPitch, 15
             elseif phase == "DEPART" then
@@ -1158,94 +1105,56 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 if s.speed >= 20 then slip = signedAngle(s.track-s.yaw) end
             elseif not targetAvailable and phase ~= "DIVE" then
                 approachRudder = 0
-                holdApproachTrack, turnState = false, {}
-            elseif phase == "TURN" or phase == "ALIGN" or phase == "CRUISE" or phase == "EXTEND" then
-                local clearanceAuthority = clamp((clearance-c.clearanceMargin)/c.turnFloorMargin,0,1)
-                local bankLimit = c.maxBank
+            elseif phase == "TURN" or phase == "ALIGN" or phase == "CRUISE"
+                or phase == "EXTEND" or phase == "DIVE" then
                 if phase == "EXTEND" then
                     desiredTrack, desiredPitch = signedAngle(targetBearing+180), altitudePitch
-                end
-                if approachSteering and math.abs(courseError) > COURSE_REACQUIRE_ERROR then
-                    approachSteering, holdApproachTrack, turnState = false, false, {}
-                    if log then log(totalTicks,"STEERING","reacquiring course with bank-and-pull") end
-                end
-                if approachSteering then
-                    local reliableTrack = s.speed >= 20
-                    local stationaryDive = smallBombDrop and not levelDrop and not moving
-                    if reliableTrack and closingSpeed > 0 and targetDistance <= 200 and not moving
-                        and not stationaryDive then
-                        holdApproachTrack = sidewaysOffset <= 8 or (holdApproachTrack and sidewaysOffset < 10)
-                    else
-                        holdApproachTrack = false
+                elseif phase == "TURN" and link then
+                    throttle = s.speed >= 20 and math.min(8,cruisePower) or 15
+                elseif phase == "DIVE" and radarTarget then
+                    local correction = steeringError
+                    if impactSteeringError then
+                        correction = correction + signedAngle(targetError-steeringError)*0.75
+                            + impactSteeringError*0.5
                     end
-                    approachRudder = 0
-                    if moving and reliableTrack then
-                        bank = clamp(steeringError*3,-20,20)*clearanceAuthority
-                    elseif stationaryDive and reliableTrack then
-                        -- Keep closing the track error through dive entry.
-                        bank = clamp(targetError*1.5,-6,6)*clearanceAuthority
-                        approachRudder = clamp(targetError*0.25,-2,2)*clearanceAuthority
-                    elseif reliableTrack and not holdApproachTrack and math.abs(targetError) > 1 then
-                        local gain = radarTarget and c.dryRun and c.trial and 1.5 or 0.75
-                        bank = clamp(targetError*gain,-6,6)*clearanceAuthority
-                        approachRudder = clamp(targetError*0.25,-2,2)*clearanceAuthority
-                    end
-                elseif link or phase == "EXTEND" then
-                    bankLimit = math.min(65,c.maxBank)
-                    local usingTrack = s.speed >= 20
-                    local course = usingTrack and s.track or s.yaw
-                    local stationaryApproach = radarTarget and phase == "TURN" and not moving
-                    bank, quietRoll = coordinatedBank(turnState,signedAngle(desiredTrack-course),usingTrack,gap,s,bankLimit,stationaryApproach)
-                    -- Match the north test at usable track speed while retaining altitude clearance limits.
-                    bank = bank * math.min(clamp((s.speed-15)/5,0,1),clearanceAuthority)
-                    if usingTrack then slip = signedAngle(s.track-s.yaw) end
-                    if phase == "TURN" then
-                        -- Keep the tested turn power ceiling.
-                        if usingTrack then
-                            throttle = math.min(8,cruisePower)
-                        else
-                            throttle = 15
-                        end
-                        if math.abs(bank) > 10 then desiredPitch = 0 end
-                    end
-                else
-                    local authority = math.min(clamp((s.speed-c.minTurnSpeed)/5,0,1),clearanceAuthority)
-                    bank = clamp(signedAngle(desiredTrack-s.track)*0.85,-bankLimit,bankLimit)*authority
+                    desiredTrack = signedAngle(s.track+correction)
                 end
-                if bank*s.roll > 0 then
-                    pull = c.turnPull*clamp((math.min(math.abs(s.roll),math.abs(bank))-10)/(bankLimit-10),0,1)
-                    if smallBombDrop and s.pitch > 12 then pull = 0 end
+
+                local limit = math.min(c.maxBank,55)*clamp((clearance-c.clearanceMargin)/c.turnFloorMargin,0,1)
+                if phase == "DIVE" then
+                    local margin = s.pos.y-dropFloor
+                    local diveLimit = radarTarget and (7+5*clamp(margin/20,0,1)) or c.bankTolerance
+                    if impactSteeringError then diveLimit = diveLimit*clamp((margin-5)/20,0.35,1) end
+                    limit = math.min(limit,diveLimit)
                 end
-            elseif phase == "DIVE" then
-                if radarTarget then
-                    approachRudder = 0
-                    if targetAvailable then
-                        local bankLimit = 7+5*clamp((s.pos.y-dropFloor)/20,0,1)
-                        if impactSteeringError then
-                            -- Roll level ahead of the pullout floor to give the
-                            -- measured bank time to settle inside the release limit.
-                            local authority = clamp((s.pos.y-dropFloor-5)/20,0.35,1)
-                            -- Keep the radar bearing correction as the primary
-                            -- alignment term. The impact estimate is an extra
-                            -- bounded lead term, not a replacement for bearing.
-                            local alignmentError = steeringError +
-                                signedAngle(targetError-steeringError)*0.75 +
-                                impactSteeringError*0.5
-                            steeringError = signedAngle(alignmentError)
-                            bank = clamp(steeringError*3,-bankLimit,bankLimit)*authority
-                        elseif moving then
-                            bank = clamp(steeringError*3,-bankLimit,bankLimit)
-                        elseif math.abs(targetError) > 1 then
-                            bank = clamp(targetError*0.75,-bankLimit,bankLimit)
-                            approachRudder = clamp(targetError*0.4,-4,4)
+                local trackError = signedAngle(desiredTrack-(s.speed >= 20 and s.track or s.yaw))
+                if c.attitude and targetAvailable then
+                    -- Keep trim and reference-rate history across mission phase changes.
+                    attitudeStep = attitudeStep or c.attitude.new({
+                        maxBank=math.min(c.maxBank,55),minPitch=-85,maxPitch=85,rudderSign=1,
+                    }).step
+                    local measured, orientation = pcall(ship.getQuaternion)
+                    if measured then
+                        local reference = approachOrientation(s.yaw+trackError,desiredPitch)
+                        local result,demand = attitudeStep({
+                            orientation=orientation,angularVelocity=s.omega,velocity=s.vel,position=s.pos,
+                        },reference,gap,{bankLimit=limit})
+                        if result then
+                            surfaces,bank,approachRudder = result,demand.bank,result.rudder
                         end
                     end
-                else
-                    bank = clamp(signedAngle(desiredTrack-s.track)*0.5,-c.bankTolerance,c.bankTolerance)
+                end
+                if not surfaces then
+                    bank = targetAvailable and clamp(trackError,-limit,limit) or 0
+                    if s.speed >= 20 then slip = signedAngle(s.track-s.yaw) end
+                    if bank*s.roll > 0 and limit > 10 then
+                        pull = c.turnPull*clamp((math.min(math.abs(bank),math.abs(s.roll))-10)/(limit-10),0,1)
+                    end
                 end
             else
                 bank = clamp(signedAngle(desiredTrack-s.yaw)*0.5,-8,8)
             end
+            if not surfaces then attitudeStep = nil end
             if phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= c.cruiseSpeed then
                 throttle = 0
             end
@@ -1255,27 +1164,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             local localThrottle
             if not link then localThrottle = throttle end
-            local surfaces
-            if c.attitude and c.dryRun and not c.releaseEnabled and targetAvailable and not approachSteering
-                and (phase == "TURN" or phase == "ALIGN" or phase == "CRUISE")
-                and targetDistance > c.diveEntryDistance
-                and s.speed >= c.minTurnSpeed and s.speed <= c.maxDiveSpeed
-                and clearance >= c.clearanceMargin+c.turnFloorMargin and math.abs(desiredPitch) <= 25
-                and gap > 0 and gap <= math.min(c.controlDelay,0.3) then
-                attitudeStep = attitudeStep or c.attitude.new({maxBank=math.min(c.maxBank,55)}).step
-                -- Preserve the existing ground-track error when commanding the nose.
-                local noseHeading = s.yaw+signedAngle(desiredTrack-s.track)
-                local reference = approachOrientation(noseHeading,desiredPitch)
-                local measured, orientation = pcall(ship.getQuaternion)
-                if measured then
-                    local result,demand = attitudeStep({
-                        orientation=orientation,angularVelocity=s.omega,velocity=s.vel,position=s.pos,
-                    },reference,gap)
-                    if result then surfaces,bank = result,demand.bank end
-                end
-            end
-            if not surfaces then attitudeStep = nil end
-            local left, right, up, down = setControls(c,s,bank,desiredPitch,localThrottle,pull,quietRoll,surfaces)
+            local left, right, up, down = setControls(c,s,bank,desiredPitch,localThrottle,pull,surfaces)
             if log then
                 log(totalTicks,samplePhase,dropDecision,{s=s,distance=targetDistance,error=targetError,floor=dropFloor,
                     hit=dropHit,flightTime=dropTime,projectedShip=projectedShip,miss=dropMiss,stable=entryStable or stable,clearance=clearance,gap=gap,
@@ -1416,7 +1305,7 @@ local function configureSteepDive(c, radar)
     end
 end
 
-local programUpdate = "F6F program updated 2026-12-22 13:54:08 UTC"
+local programUpdate = "F6F program updated 2026-12-22 14:27:12 UTC"
 
 local function main(mode, side, dropProfile, diveStyle, extra)
     print(programUpdate)
@@ -1477,7 +1366,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.disposable = c.freshPaste and (not dryRun or production.testDeparture == true)
         if c.freshPaste then c.approachHeading = production.heading end
     end
-    if c.dryRun and not c.releaseEnabled and c.forward == "+x" and type(ship.getQuaternion) == "function" then
+    if c.forward == "+x" and type(ship.getQuaternion) == "function" and fs.exists then
         local module = fs.combine(programDir,"f6fAttitude.lua")
         local chunk = fs.exists(module) and loadfile(module)
         if chunk then

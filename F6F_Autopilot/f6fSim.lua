@@ -272,8 +272,7 @@ local function simulate(run, controller, fit)
     end
     env.ship = shipFor(function() return current end)
     local attitudeTrials, previousHeading, currentPose, yawRate
-    if run.attitudeApproach then
-        assert(c.dryRun,"Attitude approach trials require a dry-run recording")
+    if run.attitudeApproach ~= false and not run.script then
         c.attitude = require("f6fAttitude")
         attitudeTrials = require("f6fAttitudeScenarios")
         previousHeading = current.heading
@@ -950,11 +949,11 @@ if command == "attitude-approach" then
                 phases[#phases+1] = lastPhase
             end
             if d.attitudeControl then
-                assert(d.commandPhase == "TURN" or d.commandPhase == "ALIGN" or d.commandPhase == "CRUISE")
+                assert(d.commandPhase == "TURN" or d.commandPhase == "ALIGN" or d.commandPhase == "CRUISE" or d.commandPhase == "DIVE" or d.commandPhase == "EXTEND")
                 assert(math.abs(d.bank) <= 55+1e-9 and d.gap <= 0.3)
                 count,sample = count+1,sample or index
             end
-            if d.commandPhase == "TURN" or d.commandPhase == "ALIGN" or d.commandPhase == "CRUISE" then
+            if d.commandPhase == "TURN" or d.commandPhase == "ALIGN" or d.commandPhase == "CRUISE" or d.commandPhase == "DIVE" or d.commandPhase == "EXTEND" then
                 approach = approach+1
                 track2,alt2 = track2+d.error^2,alt2+(row.s.y-altitude)^2
                 peakBank = math.max(peakBank,math.abs(row.s.bank))
@@ -966,7 +965,8 @@ if command == "attitude-approach" then
                 peakBank,table.concat(phases," -> "),report.result))
         return sample
     end
-    measure("Previous",simulate(run,defaultController,fit))
+    run.attitudeApproach = false
+    measure("Fallback",simulate(run,defaultController,fit))
     run.attitudeApproach = true
     local sample = measure("Quaternion",simulate(run,defaultController,fit))
     if not sample then

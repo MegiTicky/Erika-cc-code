@@ -121,7 +121,7 @@ function attitude.new(options)
         previousHeading,previousPitch = heading,pitch
 
         -- Optional derivatives describe the desired nose direction, in degrees/s
-        -- and degrees/s². Keep estimating rates in case the caller stops sending them.
+        -- and degrees/sÂ². Keep estimating rates in case the caller stops sending them.
         local targetHeadingRate,targetPitchRate = smoothedHeadingRate,smoothedPitchRate
         local newHeadingLead
         if type(motion) == "table" then
@@ -149,6 +149,9 @@ function attitude.new(options)
         if turnSide then error = turnSide*math.abs(error) end
         local turnScale = turnAuthority/math.max(0.5,speed/40)
         local bankLimit = maxBank*clamp((speed-15)/10,0,1)
+        if type(motion) == "table" and finite(motion.bankLimit) then
+            bankLimit = clamp(motion.bankLimit,0,bankLimit)
+        end
         local availableRate = turnScale*math.sin(rad(bankLimit))
         local demand = targetHeadingRate+headingGain*error+headingTrim+headingLead
         -- Learn steady heading bias after rollout, when trim cannot prolong the turn.
