@@ -270,6 +270,26 @@ function trials.coordinate(controller,simulate,describe)
     assert(math.abs(report.rows[1].data.distance-config.spawnRadius) < 0.01,"Wrong coordinate range")
     assert(summary.dive and report.result == "Recovery complete. Manual control.","Coordinate mission did not dive and recover")
     assert(report.virtualPulses == 0,"Coordinate run sent a release pulse")
+    local straightScript = base.script
+    for _,offset in ipairs({-6,6}) do
+        base.script = function(row,previous)
+            local sample = straightScript(row,previous)
+            sample.x = point.x+offset
+            return sample
+        end
+        local offsetRun = simulate(base,controller)
+        local lateCruise
+        for _,sample in ipairs(offsetRun.rows) do
+            if sample.data.commandPhase == "CRUISE" and sample.data.distance <= 200 then
+                lateCruise = sample.data
+                break
+            end
+        end
+        assert(lateCruise and lateCruise.bank*offset > 0 and lateCruise.rudder*offset > 0,
+            "Fixed-coordinate cruise stopped correcting inside 200 blocks")
+        assert(math.abs(lateCruise.bank) <= 6 and offsetRun.virtualPulses == 0)
+    end
+    base.script = straightScript
     base.disposable = true
     local departure = simulate(base,controller)
     local firstDeparture, lastDeparture

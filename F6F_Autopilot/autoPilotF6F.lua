@@ -1171,7 +1171,9 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 end
                 if approachSteering then
                     local reliableTrack = s.speed >= 20
-                    if reliableTrack and closingSpeed > 0 and targetDistance <= 200 and not moving then
+                    local fixedSteepApproach = radarTarget and radarTarget.fixed and not levelDrop
+                    if reliableTrack and closingSpeed > 0 and targetDistance <= 200 and not moving
+                        and not fixedSteepApproach then
                         holdApproachTrack = sidewaysOffset <= 8 or (holdApproachTrack and sidewaysOffset < 10)
                     else
                         holdApproachTrack = false
@@ -1179,6 +1181,10 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     approachRudder = 0
                     if moving and reliableTrack then
                         bank = clamp(steeringError*3,-20,20)*clearanceAuthority
+                    elseif fixedSteepApproach and reliableTrack then
+                        -- Keep closing the track error through dive entry.
+                        bank = clamp(targetError*1.5,-6,6)*clearanceAuthority
+                        approachRudder = clamp(targetError*0.25,-2,2)*clearanceAuthority
                     elseif reliableTrack and not holdApproachTrack and math.abs(targetError) > 1 then
                         local gain = radarTarget and c.dryRun and c.trial and 1.5 or 0.75
                         bank = clamp(targetError*gain,-6,6)*clearanceAuthority
