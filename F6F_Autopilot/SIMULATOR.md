@@ -10,6 +10,14 @@ The controller writes `f6f_dry_run_<timestamp>.csv`. It records the virtual rele
 
 Run `autoPilotF6F dry-run` to collect the same telemetry on the original fixed-coordinate steep dive. It reads the target from `autoPilotF6F.config.lua` and uses the fixed-coordinate approach and dive checks.
 
+The onboard dry run uses quaternion roll and pitch control during eligible
+TURN, ALIGN, and CRUISE ticks, before close-in approach. The terminal shows
+`quaternion approach` while it is active. Compare against the previous surface
+controller with `lua f6fSim.lua attitude-approach <flight.csv> [fit.csv ...]`.
+The simulator runs the mission with release disabled. Without fit logs, both
+controllers receive the same recorded poses to check engagement and fallback.
+With fit logs, each controller drives its own simulated aircraft.
+
 ## Replay and fit on the desktop
 
 Run this in PowerShell from `F6F_Autopilot` with Lua 5.1 on the PATH:

@@ -271,6 +271,28 @@ local function simulate(run, controller, fit)
         end
     end
     env.ship = shipFor(function() return current end)
+    local attitudeTrials, previousHeading, currentPose, yawRate
+    if run.attitudeApproach then
+        assert(c.dryRun,"Attitude approach trials require a dry-run recording")
+        c.attitude = require("f6fAttitude")
+        attitudeTrials = require("f6fAttitudeScenarios")
+        previousHeading = current.heading
+        local legacyOmega = env.ship.getOmega
+        env.ship.getQuaternion = function()
+            if index ~= run.invalidAttitudeAt then return currentPose end
+        end
+        env.ship.getOmega = function()
+            local omega = legacyOmega()
+            local heading,pitch = rad(current.heading),rad(current.pitch)
+            local correction = (yawRate or 0)*math.sin(pitch)*math.cos(pitch)
+            -- Add yaw perpendicular to the nose so pitch and roll projections
+            -- seen by the existing guidance are preserved.
+            omega.x = omega.x-correction*math.sin(heading)
+            omega.y = omega.y-(yawRate or 0)*math.cos(pitch)^2
+            omega.z = omega.z+correction*math.cos(heading)
+            return omega
+        end
+    end
     env.redstone = {
         setAnalogOutput=function(side,value) output[side] = value end,
         setOutput=function(side,value)
@@ -319,6 +341,12 @@ local function simulate(run, controller, fit)
             elseif index > 1 then
                 current = advance(fit,current,getControls(),row.physicsDt)
                 current.time = row.time
+            end
+            if attitudeTrials then
+                currentPose = attitudeTrials.orientation(current.heading,current.pitch,current.bank)
+                local dt = row.physicsDt or row.control_gap_s
+                yawRate = dt and dt > 0 and rad(angle(current.heading-previousHeading))/dt or nil
+                previousHeading = current.heading
             end
             if radar and not radar.fixed then
                 updateRadar(row.radar)
@@ -904,6 +932,72 @@ local function compareApproach(source,baseline,attempt)
 end
 
 local command = arg[1]
+if command == "attitude-approach" then
+    local run = readRun(assert(arg[2],"Supply a flight CSV"))
+    run.dryRun = true
+    local fitRuns = {}
+    for i=3,#arg do fitRuns[#fitRuns+1] = readRun(arg[i]) end
+    local fit = #fitRuns > 0 and aircraft.fit(fitRuns) or nil
+    local function measure(label,report)
+        local count,sample,approach,track2,alt2,peakBank = 0,nil,0,0,0,0
+        local altitude = dofile("autoPilotF6F.config.lua").targetY+142
+        if not run.rows[1].radar then altitude = run.target.y-1+142 end
+        local phases,lastPhase = {},nil
+        for index,row in ipairs(report.rows) do
+            local d = row.data
+            if d.commandPhase ~= lastPhase then
+                lastPhase = d.commandPhase
+                phases[#phases+1] = lastPhase
+            end
+            if d.attitudeControl then
+                assert(d.commandPhase == "TURN" or d.commandPhase == "ALIGN" or d.commandPhase == "CRUISE")
+                assert(math.abs(d.bank) <= 55+1e-9 and d.gap <= 0.3)
+                count,sample = count+1,sample or index
+            end
+            if d.commandPhase == "TURN" or d.commandPhase == "ALIGN" or d.commandPhase == "CRUISE" then
+                approach = approach+1
+                track2,alt2 = track2+d.error^2,alt2+(row.s.y-altitude)^2
+                peakBank = math.max(peakBank,math.abs(row.s.bank))
+            end
+        end
+        assert(report.virtualPulses == 0)
+        print(("%s | quaternion %d/%d ticks | bearing-track RMS %.2f deg | altitude RMS %.2f blocks | peak bank %.2f deg | %s | %s")
+            :format(label,count,approach,math.sqrt(track2/math.max(1,approach)),math.sqrt(alt2/math.max(1,approach)),
+                peakBank,table.concat(phases," -> "),report.result))
+        return sample
+    end
+    measure("Previous",simulate(run,defaultController,fit))
+    run.attitudeApproach = true
+    local sample = measure("Quaternion",simulate(run,defaultController,fit))
+    if not sample then
+        print("This flight did not meet the quaternion approach conditions.")
+        return
+    end
+    run.invalidAttitudeAt = sample
+    local invalid = simulate(run,defaultController,fit)
+    assert(not invalid.rows[sample].data.attitudeControl,"Invalid quaternion did not fall back")
+    run.invalidAttitudeAt = nil
+    local now,gap = run.rows[sample].now,run.rows[sample].control_gap_s
+    if sample == 1 then
+        run.rows[sample].control_gap_s = 0.301
+    else
+        run.rows[sample].now = run.rows[sample-1].now+301
+    end
+    run.event = function(previous)
+        if previous and previous.tick == sample then return "terminate" end
+    end
+    local delayed = simulate(run,defaultController,fit)
+    run.rows[sample].now,run.rows[sample].control_gap_s = now,gap
+    local delayedSample = delayed.ticks[sample]
+    if delayedSample then
+        assert(delayedSample.data.gap > 0.3 and not delayedSample.data.attitudeControl,
+            "Delayed sample did not fall back")
+    else
+        assert(delayed.result ~= "Manual control requested","Delayed sample was not exercised")
+    end
+    print("Invalid quaternion and delayed control fallback passed.")
+    return
+end
 if command == "approach" then
     compareApproach(readRun(assert(arg[2],"Supply a radar CSV")),assert(arg[3],"Supply a baseline controller"),
         assert(tonumber(arg[4] or "1"),"Supply a numeric attempt"))
@@ -1098,6 +1192,7 @@ else
     io.stderr:write("Usage:\n  lua f6fSim.lua replay <steep-dive.csv> [--details] [--controller <controller.lua>]\n",
         "  lua f6fSim.lua retry [controller.lua]\n",
         "  lua f6fSim.lua coordinate\n",
+        "  lua f6fSim.lua attitude-approach <flight.csv> [fit.csv ...]\n",
         "  lua f6fSim.lua approach <radar.csv> <baseline-controller.lua> [attempt]\n",
         "  lua f6fSim.lua moving <radar.csv> [scenario] [output.html|-] [speed] [scan-ms] [approach-seconds]\n",
         "  lua f6fSim.lua straight <radar.csv> [cross|reverse|away|toward|stationary] [output.html|-] [speed] [scan-ms] [approach-seconds]\n",

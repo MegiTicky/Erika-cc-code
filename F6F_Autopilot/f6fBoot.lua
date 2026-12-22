@@ -12,6 +12,7 @@ local files = {"f6fService.lua","f6fRom.lua"}
 if role == "main" then
     files[#files+1] = "autoPilotF6F.lua"
     files[#files+1] = "autoPilotF6F.config.lua"
+    files[#files+1] = "f6fAttitude.lua"
 end
 for _,name in ipairs(files) do
     local path = fs.combine(directory,name)
