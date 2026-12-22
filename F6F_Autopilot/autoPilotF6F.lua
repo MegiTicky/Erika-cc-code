@@ -1416,7 +1416,10 @@ local function configureSteepDive(c, radar)
     end
 end
 
+local programUpdate = "F6F program updated 2026-12-22 13:54:08 UTC"
+
 local function main(mode, side, dropProfile, diveStyle, extra)
+    print(programUpdate)
     local production = type(mode) == "table" and mode.coordinate and mode
     if production then mode = "dry-run" end
     local trial = mode == "trial"
@@ -1564,6 +1567,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
                         :format(c.approachHeight,c.diveEntryDistance,pitch,c.smallBombMinimumDiveSeconds,
                             c.smallBombRecoveryHeight,releaseHeight,c.recoveryLoss))
                 end
+                log(0,"START",programUpdate)
             end
         end
         local start = telemetry(c)
