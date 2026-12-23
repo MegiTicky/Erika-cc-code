@@ -16,7 +16,7 @@ dispatcher writes `/f6f-dispatch.state` and its backup.
 
 For the first test, stage the F6F on a clear runway facing down it, or start
 while it is already flying. Start both ROMs and find the ship ID from
-`ship.getId()` or the VS ship list. Use ROM release `f6f-v0.1.7` or later.
+`ship.getId()` or the VS ship list. Use ROM release `f6f-v0.1.8` or later.
 
 ```text
 f6f/f6fDispatch existing <ship-id>
@@ -29,6 +29,10 @@ enters CLIMB for an airborne start. The controller uses flat terrain mode
 with the selected coordinate's elevation, so check the runway and flight
 path for obstacles. Use the same flight and tail wiring
 as the schematic.
+
+The main ROM bundle includes the tested rollout-and-taper quaternion controller.
+Turns use a 70-degree bank cap, level-pitch guidance, 46.9 blocks/s speed hold,
+and softened aileron corrections near the commanded bank.
 
 Coordinate flights use the stationary ship flight profile, including the
 speed-dependent climb, line-of-sight dive, and up to three approaches on

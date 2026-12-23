@@ -403,11 +403,13 @@ local function verifyRack(c, rack)
     end
 end
 
-local function setControls(c, s, bank, pitch, throttle, pull, quietRoll)
+local function setControls(c, s, bank, pitch, throttle, pull, quietRoll, attitude)
     local rollOut = c.rollGain*(bank-s.roll) - c.rollDamping*s.rollRate
     if quietRoll then rollOut = 0 end
     local pitchOut = c.pitchGain*(pitch-s.pitch) - c.pitchDamping*s.pitchRate + (pull or 0)
-    if c.dryRun and c.trial then
+    if attitude then
+        rollOut,pitchOut = attitude.aileron,attitude.elevator
+    elseif c.dryRun and c.trial then
         local authority = clamp((40/math.max(20,s.speed))^2,0.3,2)
         rollOut,pitchOut = authority*rollOut,authority*pitchOut
     end
@@ -422,6 +424,12 @@ local function setControls(c, s, bank, pitch, throttle, pull, quietRoll)
     local up, down = split(pitchOut,out.pitchUp,out.pitchDown)
     if throttle ~= nil then redstone.setAnalogOutput(out.throttle,math.floor(clamp(throttle,0,15)+0.5)) end
     return left, right, up, down
+end
+
+local function approachOrientation(heading, pitch)
+    local h,p = math.rad(-90-heading)/2,math.rad(pitch)/2
+    local sh,ch,sp,cp = math.sin(h),math.cos(h),math.sin(p),math.cos(p)
+    return {x=sh*sp,y=sh*cp,z=ch*sp,w=ch*cp}
 end
 
 local function clearOutputs(c)
@@ -663,6 +671,8 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local flatFloor = flat and (c.targetY+c.flatMinimumAboveTarget+c.aircraftDepth)
     local clearedStart = not groundStart and not c.freshPaste
     local turnState = {}
+    local attitudeStep
+    local attitudeSpeedTrim = 0
     local shipMotion = {}
     local startedAt = os.epoch("utc")
     local phaseStartedAt, stoppedSince = startedAt, nil
@@ -1234,13 +1244,46 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             if phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= c.cruiseSpeed then
                 throttle = 0
             end
+            local surfaces
+            if c.attitude and targetAvailable and not approachSteering
+                and (phase == "TURN" or phase == "ALIGN" or phase == "CRUISE")
+                and targetDistance > c.diveEntryDistance
+                and s.speed >= (attitudeStep and 20 or c.minTurnSpeed) and s.speed <= c.maxDiveSpeed
+                and clearance >= c.clearanceMargin+c.turnFloorMargin and math.abs(desiredPitch) <= 25
+                and gap > 0 and gap <= math.min(c.controlDelay,0.3) then
+                attitudeStep = attitudeStep or c.attitude.new({projectedTurn=true,rolloutTaper=true,
+                    maxBank=math.min(c.maxBank,70),maxTurnElevator=15,maxTurnRudder=0}).step
+                -- Preserve the existing ground-track error when commanding the nose.
+                local noseHeading = s.yaw+signedAngle(desiredTrack-s.track)
+                local attitudePitch = phase == "TURN" and 0 or desiredPitch
+                local reference = approachOrientation(noseHeading,attitudePitch)
+                local measured, orientation = pcall(ship.getQuaternion)
+                if measured then
+                    local result,demand = attitudeStep({
+                        orientation=orientation,angularVelocity=s.omega,velocity=s.vel,position=s.pos,
+                    },reference,gap)
+                    if result then surfaces,bank,desiredPitch = result,demand.bank,attitudePitch end
+                end
+            end
+            if surfaces then
+                -- Match the flight test's speed hold and neutral rudder.
+                local speedError = math.min(46.9,c.maxDiveSpeed)-s.speed
+                local speedDemand = 10+speedError+attitudeSpeedTrim
+                if (speedDemand < 15 or speedError < 0) and (speedDemand > 0 or speedError > 0) then
+                    attitudeSpeedTrim = clamp(attitudeSpeedTrim+0.5*speedError*gap,-10,5)
+                end
+                throttle = clamp(10+speedError+attitudeSpeedTrim,0,15)
+                approachRudder = 0
+            else
+                attitudeStep,attitudeSpeedTrim = nil,0
+            end
             local rudder, sentThrottle, lastSend
             if link then
                 rudder, sentThrottle, lastSend = link.update(now,throttle,slip,approachRudder)
             end
             local localThrottle
             if not link then localThrottle = throttle end
-            local left, right, up, down = setControls(c,s,bank,desiredPitch,localThrottle,pull,quietRoll)
+            local left, right, up, down = setControls(c,s,bank,desiredPitch,localThrottle,pull,quietRoll,surfaces)
             if log then
                 log(totalTicks,samplePhase,dropDecision,{s=s,distance=targetDistance,error=targetError,floor=dropFloor,
                     hit=dropHit,flightTime=dropTime,projectedShip=projectedShip,miss=dropMiss,stable=entryStable or stable,clearance=clearance,gap=gap,
@@ -1437,6 +1480,14 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.freshPaste = not production.existing
         c.disposable = c.freshPaste and (not dryRun or production.testDeparture == true)
         if c.freshPaste then c.approachHeading = production.heading end
+    end
+    if c.forward == "+x" and type(ship.getQuaternion) == "function" then
+        local module = fs.combine(programDir,"f6fAttitude.lua")
+        local chunk = fs.exists(module) and loadfile(module)
+        if chunk then
+            local ok, module = pcall(chunk)
+            if ok and type(module) == "table" and type(module.new) == "function" then c.attitude = module end
+        end
     end
     if mode == "climb" then return climbFromAir(c) end
     if mode == "turn" then return testTurn(c,side) end
