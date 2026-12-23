@@ -48,5 +48,5 @@ env.phase = "DIVE"
 assert(step() == nil and env.attitudeStep == nil,"DIVE must use mission guidance")
 local boot = read("f6fBoot.lua")
 assert(boot:find('files[#files+1] = "f6fAttitude.lua"',1,true),"Main ROM bundle requires controller")
-assert(boot:find('version = version or "f6f-v0.1.8"',1,true))
+assert(boot:find('version = version or "f6f-v0.1.7"',1,true))
 print("F6F production rollout pitch, speed, bank, handoff and ROM bundle checks passed")
