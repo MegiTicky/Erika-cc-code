@@ -11,9 +11,10 @@ if not fs.exists(directory) then fs.makeDir(directory) end
 local files = {"f6fService.lua","f6fRom.lua"}
 if role == "main" then
     files[#files+1] = "autoPilotF6F.lua"
-    files[#files+1] = "f6fAttitude.lua"
     files[#files+1] = "autoPilotF6F.config.lua"
+    files[#files+1] = "f6fAttitude.lua"
 end
+local programUpdate
 for _,name in ipairs(files) do
     local path = fs.combine(directory,name)
     local response,reason = http.get(base..name)
@@ -25,5 +26,9 @@ for _,name in ipairs(files) do
     assert(file,"Cannot write "..path..": "..tostring(writeError))
     file.write(source)
     file.close()
+    if name == "autoPilotF6F.lua" then
+        programUpdate = source:match('local programUpdate = "([^"\r\n]+)"')
+    end
 end
+if role == "main" then print(programUpdate or "F6F program update time unavailable") end
 assert(shell.run(fs.combine(directory,"f6fRom.lua"),role,version),"F6F ROM stopped")

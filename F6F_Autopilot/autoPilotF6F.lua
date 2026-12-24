@@ -1,4 +1,5 @@
 -- JPCreate2.5 F6F autopilot. See autoPilotF6F.config.lua.
+local programUpdate = "F6F program updated 2026-12-24 05:18:04 UTC"
 local CELL = 8
 local TICK = 0.05
 local RADAR_SCAN_INTERVAL = 0.2
