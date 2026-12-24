@@ -692,7 +692,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
         if virtualRelease then return end
         redstone.setOutput(c.outputs.release,true)
         releaseTicks = c.pulseTicks
-        if c.outputs.secondRelease then secondReleaseAt = os.epoch("utc")+500 end
+        if c.outputs.secondRelease then secondReleaseAt = os.epoch("utc")+200 end
     end
     local function releasePending()
         return releaseTicks > 0 or secondReleaseAt ~= nil or secondReleaseTicks > 0

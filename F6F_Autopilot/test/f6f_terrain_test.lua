@@ -402,7 +402,7 @@ assert(result=="Recovery complete. Manual control." and #releaseEvents==4)
 local primaryOn, primaryOff, secondaryOn, secondaryOff = unpack(releaseEvents)
 assert(primaryOn.side=="back" and primaryOn.on and primaryOff.side=="back" and not primaryOff.on)
 assert(secondaryOn.side=="front" and secondaryOn.on and secondaryOff.side=="front" and not secondaryOff.on)
-assert(secondaryOn.at-primaryOn.at==500)
+assert(secondaryOn.at-primaryOn.at==200)
 assert(secondaryOff.at-secondaryOn.at==c2.pulseTicks*50)
 c2.dryRun=true
 frame,tick,releaseEvents=0,0,{}
