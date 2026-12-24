@@ -1,5 +1,6 @@
 -- Stable startup entry point for the onboard main ROM.
 local root = "https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/"
+local api = "https://api.github.com/repos/MegiTicky/Erika-cc-code/contents"
 local channel = "codex/f6f-coordinate-service"
 local directory = "/F6F_Autopilot/"
 
@@ -11,8 +12,12 @@ local function download(url)
     return source
 end
 
-local manifest = download(root..channel..directory.."f6f-main-release.txt?boot="..os.epoch("utc"))
-local revision = manifest:match("^%s*([0-9a-f]+)%s*$")
+local response, reason = http.get(api..directory.."f6f-main-release.txt?ref="..channel.."&boot="..os.epoch("utc"))
+assert(response, "F6F manifest lookup failed: "..tostring(reason))
+local manifest = textutils.unserialiseJSON(response.readAll())
+response.close()
+assert(manifest and type(manifest.content) == "string", "F6F manifest response invalid")
+local revision = textutils.decode64(manifest.content):match("^%s*([0-9a-f]+)%s*$")
 assert(revision and #revision == 40, "Invalid F6F main release manifest")
 local source = download(root..revision..directory.."f6fBoot.lua")
 local boot = assert(load(source, "@f6fBoot.lua", "t", _ENV))
