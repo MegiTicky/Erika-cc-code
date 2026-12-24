@@ -1247,7 +1247,8 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 throttle = 0
             end
             local surfaces, bearingFeedForward
-            if c.attitude and targetAvailable and not approachSteering
+            if c.attitude and targetAvailable
+                and (not approachSteering or (c.coordinate and phase == "CRUISE"))
                 and (phase == "TURN" or phase == "ALIGN" or phase == "CRUISE")
                 and targetDistance > c.diveEntryDistance
                 and s.speed >= (attitudeStep and 20 or c.minTurnSpeed) and s.speed <= c.maxDiveSpeed
