@@ -34,7 +34,7 @@ return {
     remoteComputer = 27,             -- Mission throttle and rudder over the right modem
     outputs = {
         rollLeft = "left", rollRight = "right", pitchUp = "top", pitchDown = "bottom",
-        throttle = "front", release = "back",
+        release = "back", secondRelease = "front",
     },
 
     -- Integer block offset from the onboard Command Computer to the Warium block.

@@ -84,6 +84,8 @@ failed=false
 assert(survey.scan(4,4) and not force, "Retry failed or left a force-load")
 -- A missing forward cell must initiate recovery; no release output is permitted.
 local c2=dofile("autoPilotF6F.config.lua")
+local dualReleaseOutputs = c2.outputs
+c2.outputs = {rollLeft="left",rollRight="right",pitchUp="top",pitchDown="bottom",throttle="front",release="back"}
 c2.flatTerrainMode=false
 local phaseEvents={}
 local tick=0
@@ -361,10 +363,12 @@ c2.smallBombMaximumReleaseHeight=100
 c2.smallBombRecoveryHeight=140
 c2.diveEntryDistance,c2.divePitch,c2.recoveryLoss=195,35,30
 local steepPitch=math.rad(35)
+local singleReleaseOutputs = c2.outputs
+c2.outputs = dualReleaseOutputs
 env.redstone.setOutput=function(side,value)
-    assert(side=="back")
-    releaseEvents[#releaseEvents+1]=value
+    releaseEvents[#releaseEvents+1]={side=side,on=value,at=mockClock}
 end
+local remoteThrottle = {update=function() return 0,0,mockClock end}
 env.ship.getWorldspacePosition=function()
     if #releaseEvents>0 then return {x=0,y=150,z=420} end
     local diveTicks=math.max(0,frame-4)
@@ -379,12 +383,12 @@ env.ship.getTransformationMatrix=function()
 end
 env.os.pullEventRaw=function()
     frame=frame+1; mockClock=mockClock+50
-    if frame>68 then return "terminate" end
+    if frame>90 then return "terminate" end
     return "timer",tick
 end
 frame=0; tick=0; phaseEvents={}; releaseEvents={}; scanState={stats={}}
 local diveEntry, releaseTick, waitedForHeight
-result=api.flight(c2,directRoute,{},nil,159,scanState,false,nil,true,function(index,phase,decision,data)
+result=api.flight(c2,directRoute,{},nil,159,scanState,false,remoteThrottle,true,function(index,phase,decision,data)
     if phase=="DIVE" and decision=="phase entered" then diveEntry=index end
     if decision=="above maximum release height" then waitedForHeight=true end
     if decision=="release pulse sent" or decision=="release pulse sent before pullout" then
@@ -394,17 +398,23 @@ result=api.flight(c2,directRoute,{},nil,159,scanState,false,nil,true,function(in
     end
 end)
 assert(waitedForHeight and releaseTick and releaseTick-diveEntry>=50)
-assert(result=="Recovery complete. Manual control." and #releaseEvents==2)
+assert(result=="Recovery complete. Manual control." and #releaseEvents==4)
+local primaryOn, primaryOff, secondaryOn, secondaryOff = unpack(releaseEvents)
+assert(primaryOn.side=="back" and primaryOn.on and primaryOff.side=="back" and not primaryOff.on)
+assert(secondaryOn.side=="front" and secondaryOn.on and secondaryOff.side=="front" and not secondaryOff.on)
+assert(secondaryOn.at-primaryOn.at==500)
+assert(secondaryOff.at-secondaryOn.at==c2.pulseTicks*50)
 c2.dryRun=true
 frame,tick,releaseEvents=0,0,{}
 local virtualRelease
-api.flight(c2,directRoute,{},nil,159,{stats={}},false,nil,true,function(_,_,decision,data)
+api.flight(c2,directRoute,{},nil,159,{stats={}},false,remoteThrottle,true,function(_,_,decision,data)
     if decision=="dry-run release" or decision=="dry-run release before pullout" then
         virtualRelease=data.miss
     end
 end)
 assert(virtualRelease and virtualRelease<=c2.releaseTolerance)
-for _,value in ipairs(releaseEvents) do assert(value==false,"Fixed dry run energized the release output") end
+assert(#releaseEvents==0,"Fixed dry run energized a release output")
+c2.outputs = singleReleaseOutputs
 c2.dryRun=nil
 env.ship.getTransformationMatrix=levelMatrix
 env.redstone.setOutput=function(_,v) assert(not v,"Unexpected release") end

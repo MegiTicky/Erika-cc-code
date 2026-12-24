@@ -86,11 +86,13 @@ local function validate(c, surveying)
         assert(c.flightOnly or (finite(n) and n % 1 == 0 and math.abs(n) <= 128), "Set rack." .. axis .. " to a block offset")
     end
     local seen = {}
-    for _, name in ipairs({"rollLeft", "rollRight", "pitchUp", "pitchDown", "throttle", "release"}) do
+    for _, name in ipairs({"rollLeft", "rollRight", "pitchUp", "pitchDown", "release", "throttle", "secondRelease"}) do
         local side = c.outputs[name]
-        assert(({left=true,right=true,top=true,bottom=true,front=true,back=true})[side] and not seen[side],
-            "Assign a different redstone side to " .. name)
-        seen[side] = true
+        if side ~= nil or (name ~= "throttle" and name ~= "secondRelease") then
+            assert(({left=true,right=true,top=true,bottom=true,front=true,back=true})[side] and not seen[side],
+                "Assign a different redstone side to " .. name)
+            seen[side] = true
+        end
     end
 end
 
@@ -658,7 +660,8 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local holdApproachTrack = false
     local phase, totalTicks, stable = groundStart and "TAKEOFF" or "CLIMB", 0, 0
     local attempt, retryPending, extendRange = 1, false, nil
-    local releaseTicks, releaseDone = 0, false
+    local releaseTicks, secondReleaseTicks, releaseDone = 0, 0, false
+    local secondReleaseAt
     local diveStartedAt
     local minimumDiveSeconds = smallBombDrop and c.smallBombMinimumDiveSeconds or 0
     local maximumReleaseY = smallBombDrop and c.smallBombMaximumReleaseHeight
@@ -683,6 +686,16 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
         phaseStartedAt = os.epoch("utc")
         print(nextPhase .. (reason and " - " .. reason or ""))
         if log then log(totalTicks,phase,reason or "phase entered") end
+    end
+    local function startRelease()
+        releaseDone = true
+        if virtualRelease then return end
+        redstone.setOutput(c.outputs.release,true)
+        releaseTicks = c.pulseTicks
+        if c.outputs.secondRelease then secondReleaseAt = os.epoch("utc")+500 end
+    end
+    local function releasePending()
+        return releaseTicks > 0 or secondReleaseAt ~= nil or secondReleaseTicks > 0
     end
     local function cancelRetry(reason)
         if retryPending then
@@ -714,6 +727,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             if phase == "TAKEOFF" then return "Takeoff aborted. Manual control." end
             if phase == "DEPART" then return "Departure interrupted." end
             departureAborted = true
+            secondReleaseAt = nil
             if phase == "RECOVER" then cancelRetry("manual abort")
             else recover(telemetry(c),"manual abort") end
         elseif event == "timer" and id == timer then
@@ -760,6 +774,18 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     redstone.setOutput(c.outputs.release,false)
                     if log then log(totalTicks,phase,"release pulse ended") end
                 end
+            end
+            if secondReleaseTicks > 0 then
+                secondReleaseTicks = secondReleaseTicks-1
+                if secondReleaseTicks == 0 then
+                    redstone.setOutput(c.outputs.secondRelease,false)
+                    if log then log(totalTicks,phase,"second release pulse ended") end
+                end
+            end
+            if secondReleaseAt and now >= secondReleaseAt then
+                redstone.setOutput(c.outputs.secondRelease,true)
+                secondReleaseAt, secondReleaseTicks = nil, c.pulseTicks
+                if log then log(totalTicks,phase,"second release pulse sent") end
             end
             local crossTrack = (s.pos.x-route.target.x)*route.approach.z - (s.pos.z-route.target.z)*route.approach.x
             local beforeTarget = (route.target.x-s.pos.x)*route.approach.x + (route.target.z-s.pos.z)*route.approach.z
@@ -942,7 +968,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
 
             local samplePhase = phase
             local checkSmallBomb = levelDrop and phase == "CRUISE" and not releaseDone
-            if levelDrop and releaseDone and releaseTicks == 0 then
+            if levelDrop and releaseDone and not releasePending() then
                 return "Level release complete. Manual control."
             end
             if levelDrop and not releaseDone and (phase == "TURN" or phase == "CRUISE") then
@@ -984,11 +1010,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                         if not releaseDone and miss <= c.releaseTolerance and
                             math.abs(signedAngle(c.approachHeading-s.track)) <= c.trackTolerance and
                             math.abs(s.roll) <= c.bankTolerance and s.pitch <= -c.divePitch*0.5 and s.vel.y < 0 then
-                            releaseDone = true
-                            if c.releaseEnabled then
-                                redstone.setOutput(c.outputs.release,true)
-                                releaseTicks = c.pulseTicks
-                            end
+                            startRelease()
                             recover(s,c.releaseEnabled and "released" or "dry-run release",floor)
                         end
                     end
@@ -1078,11 +1100,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     elseif nextMiss and nextMiss < miss and not nearPullout then
                         dropDecision = "waiting for closer prediction"
                     else
-                        releaseDone = true
-                        if not virtualRelease then
-                            releaseTicks = c.pulseTicks
-                            redstone.setOutput(c.outputs.release,true)
-                        end
+                        startRelease()
                         if c.bombRecorder then
                             local sent = os.epoch("utc")
                             local recordPrediction = predictSmallBomb
@@ -1122,7 +1140,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             if phase == "RECOVER" then
                 if (flat or clearance >= c.clearanceMargin) and s.pos.y >= recoverHeight-c.altitudeTolerance
-                    and s.vel.y >= 0 and math.abs(s.roll) <= c.bankTolerance and releaseTicks == 0 then
+                    and s.vel.y >= 0 and math.abs(s.roll) <= c.bankTolerance and not releasePending() then
                     if not retryPending then
                         if not c.disposable then return "Recovery complete. Manual control." end
                         if departureAborted then return "Departure interrupted." end
@@ -1360,6 +1378,7 @@ end
 
 local function testTurn(c, side)
     assert(side == "left" or side == "right", "Usage: autoPilotF6F turn left|right")
+    assert(c.outputs.throttle, "Local turn test requires a dedicated throttle output")
         local start = telemetry(c)
     local minSpeed = c.minTurnSpeed or 3
     assert(start.speed >= minSpeed, ("Reach %.0f blocks/s before starting the turn"):format(minSpeed))
@@ -1518,6 +1537,10 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         return
     end
     validate(c,mode == "survey")
+    if mode ~= "survey" and not c.outputs.throttle then
+        assert((production and production.link) or (not production and c.remoteComputer ~= nil),
+            "This output configuration requires the tail throttle controller")
+    end
     if smallBombDrop then
         assert(c.flightOnly and c.flatTerrainMode,"Small Bomb drop expects the flat direct-flight configuration")
     end
