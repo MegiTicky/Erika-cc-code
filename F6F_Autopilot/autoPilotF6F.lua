@@ -1,5 +1,5 @@
 -- JPCreate2.5 F6F autopilot. See autoPilotF6F.config.lua.
-local programUpdate = "F6F program updated 2026-12-24 05:43:36 UTC"
+local programUpdate = "F6F program updated 2026-12-24 05:53:45 UTC"
 local CELL = 8
 local TICK = 0.05
 local RADAR_SCAN_INTERVAL = 0.2
@@ -1256,10 +1256,11 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 attitudeStep = attitudeStep or c.attitude.new({projectedTurn=true,rolloutTaper=true,
                     maxBank=math.min(c.maxBank,70),maxTurnElevator=15,maxTurnRudder=0}).step
                 -- Preserve the existing ground-track error when commanding the nose.
-                local noseHeading = s.yaw+signedAngle(desiredTrack-s.track)
+                local referenceTrack = c.coordinate and phase == "CRUISE" and targetBearing or desiredTrack
+                local noseHeading = s.yaw+signedAngle(referenceTrack-s.track)
                 local attitudePitch = phase == "TURN" and 0 or desiredPitch
                 local attitudeMotion
-                if c.coordinate and math.abs(signedAngle(desiredTrack-targetBearing)) < 0.01 then
+                if c.coordinate and (phase == "TURN" or phase == "CRUISE") then
                     -- Feed the fixed-coordinate bearing rate into the quaternion controller.
                     -- heading(dx,dz) = atan2(-dx,dz), so d(heading)/dt follows this sign.
                     local bearingRate = math.deg((targetDZ*s.vel.x-targetDX*s.vel.z)

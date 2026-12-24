@@ -54,9 +54,11 @@ env.s.vel.x,env.s.vel.z = -40,0
 assert(step() and suppliedMotion.headingRate < 0)
 env.s.vel.x,env.s.vel.z = env.targetDX/20,env.targetDZ/20
 assert(step() and math.abs(suppliedMotion.headingRate) < 1e-8)
+env.phase = "CRUISE"
 env.targetBearing = 31
-assert(step() and suppliedMotion == nil)
+assert(step() and suppliedMotion and suppliedMotion.headingRate ~= nil)
 env.targetBearing = 30
+env.phase = "TURN"
 assert(env.desiredPitch == 0,"TURN must keep the tested level-pitch reference")
 assert(math.abs(env.bank) <= 70,"TURN must use the tested bank limit")
 assert(sent.throttle == 15 and sent.rudder == 0,"Send tested speed hold and neutral rudder")
