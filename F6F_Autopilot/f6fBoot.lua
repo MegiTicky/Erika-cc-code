@@ -1,12 +1,15 @@
-local role, version = ...
+local role, version, revision = ...
 assert(role == "main" or role == "tail", "Usage: f6fBoot <main|tail> [release tag]")
 version = version or "f6f-v0.1.7"
 assert(version:match("^f6f%-v%d+%.%d+%.%d+$"), "Expected an F6F release tag")
-local base = "https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/"..version.."/F6F_Autopilot/"
+assert(revision == nil or (type(revision) == "string" and #revision == 40 and revision:match("^[0-9a-f]+$")),
+    "Expected a full Git commit")
+local base = "https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/"..(revision or version).."/F6F_Autopilot/"
 local shipId = ship and ship.getId()
 shipId = type(shipId) == "number" and ("%.0f"):format(shipId) or shipId
 assert(type(shipId) == "string" and shipId:match("^%d+$"),"CC:VS ship ID unavailable")
 local directory = fs.combine("/f6f",version.."/"..shipId.."/"..role)
+if revision then directory = fs.combine(directory,revision) end
 if not fs.exists(directory) then fs.makeDir(directory) end
 local files = {"f6fService.lua","f6fRom.lua"}
 if role == "main" then

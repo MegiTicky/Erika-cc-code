@@ -79,7 +79,7 @@ The `spawn-test` diagnostics keep the pasted aircraft for inspection.
 Main ROM Command Computer:
 
 ```text
-wget run https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/codex/f6f-coordinate-service/F6F_Autopilot/f6fBoot.lua main
+wget run https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/codex/f6f-coordinate-service/F6F_Autopilot/f6fSetup.lua
 ```
 
 Tail ROM Turtle:
@@ -88,8 +88,14 @@ Tail ROM Turtle:
 wget run https://raw.githubusercontent.com/MegiTicky/Erika-cc-code/codex/f6f-coordinate-service/F6F_Autopilot/f6fBoot.lua tail
 ```
 
-Reboot both ROMs after updating the bootstrap’s pinned tag. The two ROMs must
-be on the same VS ship. Computer IDs do not need configuration.
+The main ROM checks `f6f-main-release.txt` on each boot and downloads the bundle
+from the commit named there. It prints the build commit and the program update
+time. Main and tail keep the v0.1.7 pairing version and must be on the same VS
+ship. Computer IDs do not need configuration.
+
+To publish a main update, push the tested bundle commit, then update
+`f6f-main-release.txt` to its full commit SHA on `codex/f6f-coordinate-service`.
+Reboot the main ROM to load it using the same startup command.
 
 The main terminal reports `Tail paired. On standby for coordinate request.`
 after the tail acknowledges pairing. The ROM Configuration tab continues to
