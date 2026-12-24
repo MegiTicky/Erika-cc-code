@@ -1,5 +1,5 @@
 -- JPCreate2.5 F6F autopilot. See autoPilotF6F.config.lua.
-local programUpdate = "F6F program updated 2026-12-24 05:18:04 UTC"
+local programUpdate = "F6F program updated 2026-12-24 05:43:36 UTC"
 local CELL = 8
 local TICK = 0.05
 local RADAR_SCAN_INTERVAL = 0.2
@@ -540,7 +540,7 @@ local function openDropLog(dryRun,requireLog)
         header = header .. ",control_epoch_ms,pitch_rate,radar_epoch_ms,radar_available,radar_x,radar_y,radar_z,remote_throttle,remote_send_epoch_ms"
     end
     header = header .. ",attempt,command_phase,steering_error"
-    header = header .. ",footprint_mode,deck_inside,radar_ship_id,radar_qx,radar_qy,radar_qz,radar_qw,radar_scale_x,radar_scale_y,radar_scale_z,radar_size_x,radar_size_y,radar_size_z,impact_steering_error"
+    header = header .. ",footprint_mode,deck_inside,radar_ship_id,radar_qx,radar_qy,radar_qz,radar_qw,radar_scale_x,radar_scale_y,radar_scale_z,radar_size_x,radar_size_y,radar_size_z,impact_steering_error,bearing_feedforward_deg_s"
     local opened, why = pcall(write,header,true)
     if not opened then
         pcall(file.close)
@@ -589,6 +589,7 @@ local function openDropLog(dryRun,requireLog)
             fields[#fields+1] = finite(geometry[i]) and ("%.17g"):format(geometry[i]) or ""
         end
         fields[#fields+1] = data and finite(data.impactSteeringError) and ("%.3f"):format(data.impactSteeringError) or ""
+        fields[#fields+1] = data and finite(data.bearingFeedForward) and ("%.3f"):format(data.bearingFeedForward) or ""
         write(prefix .. table.concat(fields,","),not data or tick % 20 == 0)
     end, function()
         local ok, why = pcall(file.close)
@@ -1245,7 +1246,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             if phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= c.cruiseSpeed then
                 throttle = 0
             end
-            local surfaces
+            local surfaces, bearingFeedForward
             if c.attitude and targetAvailable and not approachSteering
                 and (phase == "TURN" or phase == "ALIGN" or phase == "CRUISE")
                 and targetDistance > c.diveEntryDistance
@@ -1257,13 +1258,24 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 -- Preserve the existing ground-track error when commanding the nose.
                 local noseHeading = s.yaw+signedAngle(desiredTrack-s.track)
                 local attitudePitch = phase == "TURN" and 0 or desiredPitch
+                local attitudeMotion
+                if c.coordinate and math.abs(signedAngle(desiredTrack-targetBearing)) < 0.01 then
+                    -- Feed the fixed-coordinate bearing rate into the quaternion controller.
+                    -- heading(dx,dz) = atan2(-dx,dz), so d(heading)/dt follows this sign.
+                    local bearingRate = math.deg((targetDZ*s.vel.x-targetDX*s.vel.z)
+                        /(targetDX*targetDX+targetDZ*targetDZ))
+                    if finite(bearingRate) then attitudeMotion = {headingRate=bearingRate} end
+                end
                 local reference = approachOrientation(noseHeading,attitudePitch)
                 local measured, orientation = pcall(ship.getQuaternion)
                 if measured then
                     local result,demand = attitudeStep({
                         orientation=orientation,angularVelocity=s.omega,velocity=s.vel,position=s.pos,
-                    },reference,gap)
-                    if result then surfaces,bank,desiredPitch = result,demand.bank,attitudePitch end
+                    },reference,gap,attitudeMotion)
+                    if result then
+                        surfaces,bank,desiredPitch = result,demand.bank,attitudePitch
+                        bearingFeedForward = attitudeMotion and attitudeMotion.headingRate
+                    end
                 end
             end
             if surfaces then
@@ -1292,7 +1304,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                      throttle=math.floor(clamp(throttle,0,15)+0.5),now=now,radar=radarSnapshot,
                      sentThrottle=sentThrottle,lastSend=lastSend,attempt=radarTarget and attempt or nil,
                      commandPhase=phase,steeringError=radarTarget and targetAvailable and steeringError or nil,
-                    impactSteeringError=impactSteeringError,
+                    impactSteeringError=impactSteeringError,bearingFeedForward=bearingFeedForward,
                      footprintMode=deckProfile and "deck" or "point",deckInside=deckInside})
             end
             if totalTicks % 20 == 0 then
