@@ -83,10 +83,14 @@ formats; the ROM commands and main/tail pairing version do not change. Each
 aircraft does need a bundle that understands the fleet assignment format.
 
 ```text
+f6f/f6fDispatchFleet
 f6f/f6fDispatchFleet spotter [heading]
 f6f/f6fDispatchFleet coordinate <center-x> <impact-y> <center-z> <heading>
 f6f/f6fDispatchFleet resume
 ```
+
+Spotter is the default. After each fleet run, it waits for another designation;
+press Ctrl+T to exit. `coordinate` and `resume` still run once.
 
 In `spotter` mode, an eligible team member uses the same **F6F Spotter**
 spyglass and **Confirm** / **Cancel** buttons as single-plane dispatch. The

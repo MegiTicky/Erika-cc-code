@@ -38,7 +38,14 @@ local function exercise(spotter,scenario)
     end
     env.os = {epoch=function() return time end}
     local terminal, peakAirborne = {}, 0
-    env.print = function(line) terminal[#terminal+1] = tostring(line) end
+    local spotterWaits = 0
+    env.print = function(line)
+        terminal[#terminal+1] = tostring(line)
+        if spotter and tostring(line):find('Waiting for an eligible F6F Spotter',1,true) then
+            spotterWaits = spotterWaits+1
+            if spotterWaits == 2 then error('Terminated',0) end
+        end
+    end
     env.sleep = function(seconds)
         time = time+math.floor(seconds*1000+0.5)
         assert(time < 510000,'Fleet did not finish')
@@ -247,8 +254,9 @@ local function exercise(spotter,scenario)
     local oldOK,oldErr = pcall(dispatch,'dry-run','5000','18','6100','0')
     assert(not oldOK and tostring(oldErr):find('Usage:',1,true),'A runtime dry fleet option must not be available')
     if spotter then
-        dispatch('spotter')
-        assert(prompts==3 and cancellations==1 and rayReads==12 and randomCalls==1,'Unexpected spotter flow')
+        local ok,err = pcall(dispatch)
+        assert(not ok and err=='Terminated' and spotterWaits==2,'Expected Spotter to wait for a new mission')
+        assert(prompts==3 and cancellations==1 and rayReads==12 and randomCalls==1 and entityScans==1,'Unexpected spotter flow')
         assert(pastes[3].x==3350 and pastes[3].z==5061,'Middle lane not centered on the confirmed hit')
     elseif scenario == 'interrupt-assignment' then
         local ok,err = pcall(dispatch,'coordinate','5000','18','6100','0')
