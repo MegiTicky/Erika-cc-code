@@ -16,7 +16,7 @@ local cfg = {
 local mode, argument, shipArgument = ...
 local fleet = type(mode) == "table" and mode.fleet and mode
 if fleet then mode = nil end
-local root = fs.getDir(shell.getRunningProgram())
+local root = fleet and fleet.root or fs.getDir(shell.getRunningProgram())
 local service = assert(loadfile(fs.combine(root,"f6fService.lua")))()
 local existing = mode == "existing" and service.id(argument)
 local testShip = mode == "spawn-test" and argument == "target" and service.id(shipArgument)
@@ -55,7 +55,8 @@ local item = [[minecraft:spyglass{display:{Name:'{"text":"F6F Spotter","italic":
 local stateFile = "/f6f-dispatch.state"
 local heartbeatTimeout = 10000
 local job, sessions, cleanup, batch = nil, {}, {}, nil
-local fleetGap, fleetDisplacement, fleetClearance, fleetLate = 3000,120,48,6000
+local fleetGap, fleetDisplacement = 3000,120
+local fleetRegisterTimeout, fleetStartTimeout = 30000,30000
 local dim = "execute in " .. cfg.dimension .. " run "
 local function run(command) return commands.exec(dim .. command) end
 local function tell(player,message)
@@ -103,13 +104,10 @@ local function stopPastes(reason)
     save()
 end
 
-local function fleetIsLate(now)
-    return batch.firstPaste and now-batch.firstPaste > (batch.next-1)*fleetGap+fleetLate
-end
-
 local function setPhase(phase)
     job.phase = phase
     save()
+    if batch then fleetLog("phase",job,phase) end
 end
 
 local function releaseTickets(tickets,keep)
@@ -260,13 +258,18 @@ local function assign(phase)
     local fields = {service.version,job.id,job.expiry,
         ("%.5f"):format(target.x),("%.5f"):format(target.y),("%.5f"):format(target.z),
         ("%.5f"):format(job.heading),phase,source}
-    if batch then fields[10],fields[11] = cfg.fleetLaneHalfWidth,batch.entryAt end
+    if batch then
+        local dx,dz = target.x-job.spawn.x,target.z-job.spawn.z
+        local entryAt = job.launchAt+10000+math.floor(math.max(0,math.sqrt(dx*dx+dz*dz)-195)*25)
+        fields[10],fields[11] = cfg.fleetLaneHalfWidth,entryAt
+        fleetLog("planned_entry",job,entryAt)
+    end
     service.set("ships.s"..job.ship..".assignment",(table.unpack or unpack)(fields))
 end
 
 local function finish(reason)
     job.reason = reason
-    if batch and not job.cleared then stopPastes(reason) end
+    if batch and not job.flightStart then stopPastes(reason) end
     setPhase("cleanup")
 end
 
@@ -355,29 +358,21 @@ local function pasteAircraft(feedback)
         print(("Target %.1f %.1f %.1f"):format(job.target.x,job.target.y,job.target.z))
     end
     feedback("vmod schem load-from-sever "..cfg.schematic)
+    local yaw = -job.heading+(cfg.pasteYawOffset or 0)
     if batch then
-        if fleetIsLate(service.now()) then
-            stopPastes("launch train behind schedule")
-            return finish("Fleet paste cancelled before issuing the place command")
-        end
         job.pasteAt = service.now()
-        batch.firstPaste = batch.firstPaste or job.pasteAt
-        -- Initial estimate: 40 blocks/s to the 195-block gate plus four seconds to get moving.
-        if not batch.entryAt then
-            batch.entryAt = batch.firstPaste+math.floor((cfg.spawnRadius+4*fleetDisplacement-195)*25)+4000
-            fleetLog("planned_entry",nil,batch.entryAt)
-        end
         batch.next = batch.next+1
         save()
-        fleetLog("paste",job,("slot=%d x=%d y=%d z=%d"):format(job.index,p.x,p.y,p.z))
+        fleetLog("paste",job,("slot=%d x=%d y=%d z=%d yaw=%.3f"):format(job.index,p.x,p.y,p.z,yaw))
     end
     local command = ("vmod schem place %d %d %d (0 %.3f 0) %s"):format(
-        p.x,p.y,p.z,-job.heading+(cfg.pasteYawOffset or 0),name)
+        p.x,p.y,p.z,yaw,name)
     if batch then
         job.pasteAt = service.now()
         feedback(command)
         job.pasteDoneAt = service.now()
         save()
+        fleetLog("registration_wait",job,"Waiting up to 30 s for paired ROM")
     else
         feedback(command)
     end
@@ -436,20 +431,20 @@ local function fleetTrack(now)
     local vx,vz = batch.vx,batch.vz
     local cross = (pos.x-job.target.x)*vz-(pos.z-job.target.z)*vx
     job.maxDrift = math.max(job.maxDrift or 0,math.abs(cross))
-    if math.abs(cross) > cfg.fleetLaneHalfWidth then stopPastes("aircraft exceeded lane corridor") end
-    if not job.cleared and (pos.x-job.slot.x)*vx+(pos.z-job.slot.z)*vz >= fleetClearance then
-        job.cleared = true
-        fleetLog("slot_clear",job,timestamp)
-        save()
-    end
     for _,other in ipairs(batch.jobs) do
         local p = other.sample
         if other ~= job and other.phase ~= "retired" and p and math.abs(timestamp-other.sampleAt) <= 500 then
             local distance = math.sqrt((p.x-pos.x)^2+(p.y-pos.y)^2+(p.z-pos.z)^2)
             batch.minSeparation = math.min(distance,batch.minSeparation or math.huge)
-            if distance < 32 then stopPastes("sampled separation below 32 blocks") end
         end
     end
+end
+
+local function predecessorReleased(previous,now)
+    if not previous then return true end
+    local pasteAt = previous.pasteDoneAt or previous.pasteAt
+    return previous.phase == "retired" and not cleanup[previous.id]
+        and pasteAt ~= nil and now-pasteAt >= fleetGap
 end
 
 local function worker()
@@ -462,7 +457,8 @@ local function worker()
         local reason = finished.reason
         if cleanup[finished.id] then reason = reason.." Cleanup pending." end
         tell(finished.player,{text=reason,color=finished.success and "green" or "yellow"})
-        print(finished.id..": "..reason)
+        if batch then fleetLog("aircraft_finished",finished,reason)
+        else print(finished.id..": "..reason) end
         return
     end
     if now > job.expiry then
@@ -474,20 +470,18 @@ local function worker()
         end
         return finish("F6F request expired. Check the aircraft in game.")
     end
-    if batch and not job.launchAt and job.pasteAt and now-job.pasteAt >= 12000 then
-        return finish("Fleet aircraft did not register in time")
+    if batch and job.phase == "registering" and job.pasteAt
+        and now-(job.pasteDoneAt or job.pasteAt) >= fleetRegisterTimeout then
+        return finish("Fleet aircraft did not register within 30 seconds of paste")
     end
     if job.phase == "accepted" then return prepare() end
     if batch and job.phase == "slot_check" then
         if now < job.checkAt then return end
         local previous = batch.jobs[job.index-1]
-        if previous and (previous.phase ~= "airborne" or not previous.sampleAt
-            or now-previous.sampleAt > 1000 or now-(previous.pasteDoneAt or previous.pasteAt) < fleetGap) then return end
-        local p = job.slot
-        if not spawnClear(p.x,p.y,p.z) or next(nearby(p.x,p.z,fleetClearance)) then
-            return finish("Fleet spawn slot unavailable")
-        end
-        job.spawn = p
+        if not predecessorReleased(previous,now) then return end
+        local slot = job.slot
+        -- The CraftOS journal serializer rejects shared table references.
+        job.spawn = {x=slot.x,y=slot.y,z=slot.z}
         return pasteAircraft(showFeedback)
     end
     if job.phase == "placing" or (job.phase == "booting" and not job.targetOnly and not job.existing) then
@@ -509,14 +503,13 @@ local function worker()
         print(("Sending coordinates to ship %s."):format(id))
     end
     if batch and job.launchAt then fleetTrack(now) end
-    if batch and job.launchAt and not job.flightStart and now-job.launchAt >= heartbeatTimeout then
-        return finish("Fleet ROM did not report flight start; check its loaded build")
+    if batch and job.launchAt and not job.flightStart and now-job.launchAt >= fleetStartTimeout then
+        return finish("Fleet ROM did not report flight start within 30 seconds of assignment")
     end
     local status = service.get("ships.s"..job.ship..".status")
     if status and status[1] ~= job.id then status = nil end
     if status and (status[2] == "recovered" or status[2] == "failed") then
         job.success = status[2] == "recovered"
-        if batch and not job.success then stopPastes("Fleet aircraft reported a flight failure") end
         local reason = job.success and "Recovered. Manual control." or "F6F stopped."
         if job.spawn and not job.testFlight then
             if status[6] == "departed" then reason = "F6F completed its departure."
@@ -525,11 +518,12 @@ local function worker()
                 reason, job.success = "F6F recovered without release.", false
             else reason = job.success and "F6F recovered." or reason end
         end
+        if batch then job.success = job.success and status[6] == "departed" end
         return finish(reason.." Last position "..table.concat(status,", ",3,math.min(#status,5)))
     end
     if job.phase == "dispatching" or (job.existing and job.phase == "booting") then
         if not job.launchAt then job.launchAt = now; save() end
-        if not status or job.phase == "booting" then assign("launch") end
+        if not (fleet and fleet.resume) and (not status or job.phase == "booting") then assign("launch") end
         setPhase("in_flight")
         return
     end
@@ -546,16 +540,15 @@ local function worker()
     local pos, timestamp = reportedPosition(job.ship)
     local heartbeat = status and (status[2] == "takeoff" or status[2] == "airborne"
         or job.phase == "takeoff" or job.phase == "airborne")
-    if heartbeat then
+    if heartbeat and (not batch or job.flightStart) then
         if not job.lastContact then
             job.lastContact = now
             if job.phase == "airborne" or job.phase == "takeoff" then
-                job.lastContact = timestamp or job.launchAt or job.expiry-240000
+                job.lastContact = timestamp or job.flightStart or job.launchAt or job.expiry-240000
             end
             save()
         end
         if now-math.max(timestamp or 0,job.lastContact) >= heartbeatTimeout then
-            if batch then stopPastes("F6F aircraft contact lost") end
             return finish("F6F aircraft contact lost.")
         end
     end
@@ -580,39 +573,45 @@ local function worker()
     end
 end
 
-if fleet then
-    if batch then
-        assert(fleet.resume,"A fleet is pending; run f6fDispatchFleet resume")
-        stopPastes("dispatcher restarted")
-    elseif not fleet.resume then
-        assert(spawnReady and radar,"Fleet dispatch needs calibrated schematic yaw and ship radar")
-        assert(service.number(fleet.heading,-360,360) and service.number(fleet.y,-64,320)
-            and inArea(fleet.x,fleet.z,0),"Invalid fleet center or heading")
-        assert(service.number(cfg.fleetLaneHalfWidth,4,16) and service.number(cfg.fleetLaneSpacing,
-            math.max(40,32+2*cfg.fleetLaneHalfWidth+2),120),"Fleet lane spacing is too small or invalid")
-        local now = service.now()
-        local yaw = math.rad(fleet.heading)
-        local vx,vz = -math.sin(yaw),math.cos(yaw)
-        batch = {id=("f6f_fleet_%.0f"):format(now),next=1,jobs={},vx=vx,vz=vz}
-        for index=1,5 do
-            local lateral, distance = (index-3)*cfg.fleetLaneSpacing,cfg.spawnRadius+(5-index)*fleetDisplacement
-            local target = {x=fleet.x+lateral*vz,y=fleet.y,z=fleet.z-lateral*vx}
-            local slot = {x=math.floor(target.x-distance*vx+0.5),y=cfg.spawnY,
-                z=math.floor(target.z-distance*vz+0.5)}
-            assert(inArea(target.x,target.z,32) and inArea(slot.x,slot.z,64)
-                and inArea(target.x+650*vx,target.z+650*vz,32),"Fleet lane leaves the configured operating area")
-            batch.jobs[index] = {id=("f6f_%.0f%d"):format(now,index),index=index,target=target,slot=slot,
-                heading=fleet.heading,chunks={},phase="queued",expiry=now+240000,releaseEnabled=false}
-        end
-        save()
-        local log = fs.open("/"..batch.id.."_fleet.csv","a")
-        if log then log.writeLine("dispatcher_utc_ms,event,request_id,value"); log.close() end
+local function planFleet(center,heading)
+    if not center or not service.number(center.y,-64,320) or not inArea(center.x,center.z,0) then
+        return nil,"Invalid fleet center"
     end
+    local now = service.now()
+    heading = heading or math.random()*360
+    local yaw = math.rad(heading)
+    local vx,vz = -math.sin(yaw),math.cos(yaw)
+    local planned = {id=("f6f_fleet_%.0f"):format(now),next=1,jobs={},vx=vx,vz=vz,bearing=heading}
+    for index=1,5 do
+        local lateral, distance = (index-3)*cfg.fleetLaneSpacing,cfg.spawnRadius+(5-index)*fleetDisplacement
+        local anchor = {x=center.x+lateral*vz,z=center.z-lateral*vx}
+        local slot = {x=math.floor(anchor.x-distance*vx+0.5),y=cfg.spawnY,
+            z=math.floor(anchor.z-distance*vz+0.5)}
+        local target = {x=center.x,y=center.y,z=center.z}
+        planned.jobs[index] = {id=("f6f_%.0f%d"):format(now,index),index=index,target=target,slot=slot,
+            heading=service.heading(target.x-slot.x,target.z-slot.z),chunks={},phase="queued",
+            expiry=now+240000,releaseEnabled=false}
+    end
+    return planned
+end
+
+local function startFleet(planned)
+    batch = planned
+    save()
+    local path = "/"..batch.id.."_fleet.csv"
+    local log = fs.open(path,"a")
+    if log then log.writeLine("dispatcher_utc_ms,event,request_id,value"); log.close() end
+    print(log and "Fleet log: "..path or "Fleet log unavailable; showing events on this terminal only.")
+    local center = batch.jobs[3].target
+    fleetLog("fleet_start",nil,("dry-run center=(%.2f, %.2f, %.2f) batch_bearing=%.2f"):format(
+        center.x,center.y,center.z,batch.bearing))
+end
+
+local function runFleet()
     local tidyUntil
     while batch or next(cleanup) do
         local active = false
         if batch then
-            if fleetIsLate(service.now()) then stopPastes("launch train behind schedule") end
             for _,member in ipairs(batch.jobs) do
                 if member.phase ~= "queued" and member.phase ~= "retired" then
                     active,job = true,member
@@ -622,33 +621,45 @@ if fleet then
                         else worker() end
                     end)
                     if not ok then
-                        print(tostring(err))
+                        fleetLog("dispatcher_error",member,member.phase..": "..tostring(err))
                         stopPastes("dispatcher error")
                         if job and job.phase ~= "cleanup" then finish("Fleet aircraft fault") end
                     end
                     job = nil
+                end
+                local pending = cleanup[member.id]
+                if member.phase == "retired" and pending and not pending.waitLogged then
+                    pending.waitLogged = true
+                    fleetLog("cleanup_wait",member,"Cleanup pending; retrying. Ctrl+T then resume to monitor cleanup only.")
+                    save()
                 end
             end
             if not batch.stopped and batch.next <= #batch.jobs then
                 local index = batch.next
                 local member,previous = batch.jobs[index],batch.jobs[index-1]
                 local now = service.now()
-                if member.phase == "queued" and (not previous or (previous.cleared
-                    and previous.phase == "airborne" and previous.sampleAt and now-previous.sampleAt <= 1000)) then
+                if member.phase == "queued" and predecessorReleased(previous,now) then
                     member.phase,active = "accepted",true
+                    member.expiry = now+240000
                     save()
                 end
             end
             if not active and (batch.stopped or batch.next > #batch.jobs) then
                 local first,last,count = math.huge,0,0
+                local pasted,completed = 0,0
                 for _,member in ipairs(batch.jobs) do
-                    if member.pasteAt then fleetLog("max_cross_track",member,("%.2f"):format(member.maxDrift or 0)) end
+                    if member.pasteAt then
+                        pasted = pasted+1
+                        if member.success then completed = completed+1 end
+                        fleetLog("max_cross_track",member,("%.2f"):format(member.maxDrift or 0))
+                    end
                     if member.diveEntry then
                         first,last,count = math.min(first,member.diveEntry),math.max(last,member.diveEntry),count+1
                     end
                 end
                 fleetLog("min_separation",nil,batch.minSeparation and ("%.2f"):format(batch.minSeparation) or "unavailable")
                 fleetLog("entry_spread",nil,("%d/5 entered; %s"):format(count,count >= 2 and (last-first).." ms" or "unavailable"))
+                fleetLog("sortie_results",nil,("pasted=%d completed=%d failed=%d"):format(pasted,completed,pasted-completed))
                 batch = nil
                 save()
             end
@@ -662,7 +673,6 @@ if fleet then
         end
         sleep(0.2)
     end
-    return
 end
 
 if testFlight then
@@ -763,6 +773,7 @@ local function eligible(player)
         if run(("execute if entity @a[name=%s,team=%s,distance=0..]"):format(player,team)) then return true end
     end
 end
+local confirmedFleet, fleetSpotter
 local function playerTick(player)
     if not eligible(player) then sessions[player] = nil; return end
     if not run(("execute if data entity %s Inventory[{id:\"minecraft:spyglass\",tag:{f6f_spotter:1b}}]"):format(player)) then
@@ -777,6 +788,14 @@ local function playerTick(player)
     elseif score(player,objectives.confirm) ~= 0 then
         clear(player,objectives.confirm)
         if job then tell(player,{text="F6F request status: "..job.phase})
+        elseif session and fleet then
+            sessions[player] = nil
+            local planned,reason = planFleet(session.point,fleet.heading)
+            if planned then
+                confirmedFleet, fleetSpotter = planned, player
+            else
+                tell(player,{text=reason,color="yellow"})
+            end
         elseif session and not (existing or spawnReady) then
             tell(player,{text=calibrationMessage,color="yellow"})
         elseif session then
@@ -806,9 +825,11 @@ local function playerTick(player)
     end
 end
 
-commands.exec("scoreboard objectives add "..objectives.use.." minecraft.used:minecraft.spyglass")
-for _,objective in ipairs({objectives.confirm,objectives.cancel}) do
-    commands.exec("scoreboard objectives add "..objective.." trigger")
+local function initSpotter()
+    commands.exec("scoreboard objectives add "..objectives.use.." minecraft.used:minecraft.spyglass")
+    for _,objective in ipairs({objectives.confirm,objectives.cancel}) do
+        commands.exec("scoreboard objectives add "..objective.." trigger")
+    end
 end
 local function runWorker()
     while true do
@@ -826,23 +847,56 @@ local function runWorker()
         sleep(0.2)
     end
 end
+local function pollSpotter()
+    local ok,err = pcall(function()
+        local listed,lines = commands.exec("list")
+        local names = listed and type(lines) == "table" and tostring(lines[1]):match(":%s*(.*)$")
+        if names then
+            for name in names:gmatch("[^,%s]+") do
+                if name:match("^[%w_]+$") then playerTick(name) end
+                if confirmedFleet then return end
+            end
+        elseif radar then
+            for _,p in ipairs(radar.scanForPlayers(9999) or {}) do
+                if type(p.nickname) == "string" and p.nickname:match("^[%w_]+$") then playerTick(p.nickname) end
+                if confirmedFleet then return end
+            end
+        end
+    end)
+    if not ok then print(tostring(err)) end
+end
 local function runSpotter()
     while true do
-        local ok,err = pcall(function()
-            local listed,lines = commands.exec("list")
-            local names = listed and type(lines) == "table" and tostring(lines[1]):match(":%s*(.*)$")
-            if names then
-                for name in names:gmatch("[^,%s]+") do
-                    if name:match("^[%w_]+$") then playerTick(name) end
-                end
-            elseif radar then
-                for _,p in ipairs(radar.scanForPlayers(9999) or {}) do
-                    if type(p.nickname) == "string" and p.nickname:match("^[%w_]+$") then playerTick(p.nickname) end
-                end
-            end
-        end)
-        if not ok then print(tostring(err)) end
+        pollSpotter()
         sleep(1)
     end
 end
+
+if fleet then
+    if batch then
+        assert(fleet.resume,"A fleet is pending; run f6fDispatchFleet resume")
+        stopPastes("dispatcher restarted")
+    elseif not fleet.resume then
+        assert(not next(cleanup),"Cleanup pending; run f6fDispatchFleet resume")
+        assert(spawnReady,"Fleet dispatch needs calibrated schematic yaw")
+        assert(fleet.spotter and fleet.heading == nil or service.number(fleet.heading,-360,360),"Invalid fleet heading")
+        assert(service.number(cfg.fleetLaneHalfWidth,4,16) and service.number(cfg.fleetLaneSpacing,
+            math.max(40,32+2*cfg.fleetLaneHalfWidth+2),120),"Fleet lane spacing is too small or invalid")
+        if fleet.spotter then
+            initSpotter()
+            print("Waiting for an eligible F6F Spotter to designate and confirm the dry-run fleet center.")
+            while not confirmedFleet do
+                pollSpotter()
+                if not confirmedFleet then sleep(1) end
+            end
+            startFleet(confirmedFleet)
+            tell(fleetSpotter,{text="F6F fleet preparing. Release disabled.",color="green"})
+        else
+            startFleet(assert(planFleet(fleet.center,fleet.heading)))
+        end
+    end
+    return runFleet()
+end
+
+initSpotter()
 parallel.waitForAny(runWorker,runSpotter)

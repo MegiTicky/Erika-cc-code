@@ -83,26 +83,35 @@ formats; the ROM commands and main/tail pairing version do not change. Each
 aircraft does need a bundle that understands the fleet assignment format.
 
 ```text
+f6f/f6fDispatchFleet spotter [heading]
 f6f/f6fDispatchFleet dry-run <center-x> <impact-y> <center-z> <heading>
 f6f/f6fDispatchFleet resume
 ```
 
-Heading 0 flies toward +Z; heading 90 flies toward −X. The five parallel
-lanes start 48 blocks apart, with a ±7-block corridor around each centerline.
-The measured saved wingspan is about 13.3 blocks, but the moving schematic
-has not been collision-tested in game. The dispatcher uses 32 blocks as a
-provisional aircraft-to-aircraft separation threshold, not a certified margin.
-The 15-block virtual effect radius applies around each simulated impact,
-not around the lane center or aircraft.
+In `spotter` mode, an eligible team member uses the same **F6F Spotter**
+spyglass and **Confirm** / **Cancel** buttons as single-plane dispatch. The
+confirmed world-block hit, including its elevation, is the common target for
+all five sorties. Omit the heading to choose a random spawn side; heading 0
+approaches from −Z and heading 90 from +X. The offsets distinguish paste
+points, not flight lanes. Only the target must be in the configured area. Use
+`dry-run` to enter the point and elevation without a spotter.
 
-The fleet only accepts dry runs: neither release output fires. It waits for
-registration and slot clearance and at least three seconds after the last
-paste command returned before placing the next aircraft. A blocked slot,
-excess drift, or timing delay stops further pastes; aircraft already assigned
-can finish independently. After an interruption, `resume` monitors existing
-flights and retries cleanup without launching any more aircraft. The fleet CSV
-records paste, registration, flight-start and dive-entry events, plus maximum
-cross-track drift, sampled minimum separation and dive-entry spread.
+Both fleet entry points are dry-run only: neither release output fires. The
+dispatcher launches one aircraft at a time and waits for its exact-name cleanup
+and the three-second paste gap before launching the next. Spawn points are not
+pre-checked for blocks or unrelated ships. Each aircraft has 30 seconds after
+paste to register and 30 seconds after assignment to report flight start. There
+is no shared arrival schedule. `resume` monitors and retries existing cleanup
+without launching another aircraft.
+
+The onboard controller steers to the target with the shared quaternion approach
+when orientation, speed and clearance allow it. A bad heading or missed
+alignment can be corrected in normal flight; neither triggers a lane recovery.
+It still needs a stable approach to enter the dive, and terrain safeguards and
+physical pullout still apply. The dispatcher CSV records paste, registration,
+flight-start and dive-entry events, and reports drift as a diagnostic. Older
+concurrent simulation scenarios are regression cases, not the current launch
+policy. The desktop fit does not validate actual VMod paste or ROM startup.
 
 ## ROM commands
 
@@ -135,6 +144,7 @@ show `running line 1` while the service is listening.
 
 ```powershell
 lua test/f6f_service_test.lua
+lua test/f6f_fleet_test.lua
 lua f6fSim.lua coordinate
 lua f6fSim.lua retry
 ```

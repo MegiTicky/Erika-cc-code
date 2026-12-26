@@ -677,7 +677,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local flatFloor = flat and (c.targetY+c.flatMinimumAboveTarget+c.aircraftDepth)
     local clearedStart = not groundStart and not c.freshPaste
     local turnState = {}
-    local attitudeStep
+    local attitudeStep, fleetAttitudeEngaged
     local attitudeSpeedTrim = 0
     local shipMotion = {}
     local startedAt = os.epoch("utc")
@@ -790,16 +790,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             local crossTrack = (s.pos.x-route.target.x)*route.approach.z - (s.pos.z-route.target.z)*route.approach.x
             local beforeTarget = (route.target.x-s.pos.x)*route.approach.x + (route.target.z-s.pos.z)*route.approach.z
-            local laneTrack, laneInside, entryRemaining
-            if formation then
-                local lateralSpeed = s.vel.x*route.approach.z-s.vel.z*route.approach.x
-                laneInside = math.abs(crossTrack) <= formation.halfWidth and
-                    math.abs(crossTrack+lateralSpeed*c.controlDelay) <= formation.halfWidth
-                -- Dampen drift before the edge; do not chase the target bearing or turn back across the lanes.
-                local correction = math.deg(math.atan2(crossTrack+lateralSpeed*0.75,math.max(12,s.speed*1.25)))
-                laneTrack = c.approachHeading+clamp(correction,-12,12)
-                entryRemaining = beforeTarget-c.diveEntryDistance
-            end
             local targetDX, targetDZ = route.target.x-s.pos.x, route.target.z-s.pos.z
             local targetDistance = length(targetDX,targetDZ)
             local targetBearing = targetDistance > 0.01 and heading(targetDX,targetDZ) or s.track
@@ -819,8 +809,8 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 relativeClosingSpeed = closingSpeed-(targetDX*shipMotion.vx+targetDZ*shipMotion.vz)/targetDistance
             end
             local courseError = radarTarget and steeringError or targetError
-            if formation then courseError = signedAngle(laneTrack-s.track) end
             local desiredTrack, desiredPitch, bank, pull = route.startTrack, 0, 0, 0
+            if formation and targetAvailable and phase == "CLIMB" then desiredTrack = targetBearing end
             local climbLimit = c.climbPitch
             if radarTarget then
                 local authority = clamp((s.speed-c.rotationSpeed)/math.max(1,c.minTurnSpeed-c.rotationSpeed),0,1)
@@ -860,15 +850,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     if phase == "DEPART" then return "Departure stopped: "..fault end
                     if phase == "RECOVER" then cancelRetry(fault)
                     else recover(s,fault,faultHeight) end
-                end
-            end
-
-            if formation and phase ~= "TAKEOFF" and phase ~= "RECOVER" then
-                if math.abs(crossTrack) > formation.halfWidth or (phase == "DIVE" and not laneInside) then
-                    if phase == "DEPART" then departureAborted = true end
-                    recover(s,"outside formation lane")
-                elseif phase == "CLIMB" and entryRemaining <= 0 then
-                    recover(s,"formation entry reached during climb")
                 end
             end
 
@@ -918,7 +899,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 desiredPitch = smallBombDrop and math.min(altitudePitch,dropClimbPitch) or altitudePitch
                 desiredTrack = signedAngle(s.track+courseError)
                 local aligned = targetAvailable and math.abs(courseError) <= c.trackTolerance and
-                    (not formation or (laneInside and math.abs(signedAngle(c.approachHeading-s.track)) <= c.trackTolerance)) and
                     math.abs(s.roll) <= c.bankTolerance and
                     (radarTarget or math.abs(s.pos.y-altitude) <= approachAltitudeTolerance) and
                     s.speed >= c.minDiveSpeed and s.speed <= c.maxDiveSpeed and relativeClosingSpeed > 0 and
@@ -971,13 +951,11 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 end
             end
 
-            if formation and (phase == "TURN" or phase == "CRUISE") and entryRemaining <= 0 then
-                if laneInside and phase == "CRUISE" and stable >= c.stableTicks
-                    and targetDistance >= RADAR_MIN_ENTRY_RANGE then
+            if formation and (phase == "TURN" or phase == "CRUISE") and targetAvailable then
+                if phase == "CRUISE" and stable >= c.stableTicks
+                    and targetDistance <= c.diveEntryDistance and targetDistance >= RADAR_MIN_ENTRY_RANGE then
                     entryStable = stable
                     enter("DIVE")
-                else
-                    recover(s,"formation approach not stable at entry")
                 end
             elseif not formation and radarTarget and targetAvailable and (phase == "TURN" or phase == "CRUISE")
                 and targetDistance <= c.diveEntryDistance then
@@ -1170,8 +1148,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             if phase == "RECOVER" then
                 if (flat or clearance >= c.clearanceMargin) and s.pos.y >= recoverHeight-c.altitudeTolerance
-                    and s.vel.y >= 0 and math.abs(s.roll) <= c.bankTolerance and not releasePending()
-                    and (not formation or laneInside) then
+                    and s.vel.y >= 0 and math.abs(s.roll) <= c.bankTolerance and not releasePending() then
                     if not retryPending then
                         if not c.disposable then return "Recovery complete. Manual control." end
                         if departureAborted then return "Departure interrupted." end
@@ -1208,8 +1185,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 desiredPitch = clamp((recoverHeight-s.pos.y)*altitudeGain-s.vel.y*0.6,-c.climbPitch,climbLimit)
                 bank = clamp(signedAngle(recoverTrack-s.track)*0.5,-c.bankTolerance,c.bankTolerance)
                 if s.speed >= 20 then slip = signedAngle(s.track-s.yaw) end
-            elseif formation then
-                -- Formation uses the same lane in climb, approach and dive; phase logic still owns pitch.
             elseif not targetAvailable and phase ~= "DIVE" then
                 approachRudder = 0
                 holdApproachTrack, turnState = false, {}
@@ -1294,31 +1269,14 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             else
                 bank = clamp(signedAngle(desiredTrack-s.yaw)*0.5,-8,8)
             end
-            local throttleCutoff = c.cruiseSpeed
-            if formation then
-                local bankLimit = (phase == "RECOVER" or phase == "DIVE" or phase == "TAKEOFF") and 8 or 12
-                local course = s.speed >= 20 and s.track or s.yaw
-                local authority = clamp((s.speed-15)/5,0,1)
-                bankLimit = math.min(bankLimit,c.maxBank)
-                bank = clamp(signedAngle(laneTrack-course)*1.25,-bankLimit,bankLimit)*authority
-                slip, approachRudder = nil, 0
-                if phase == "CRUISE" then
-                    local nominal = clamp(c.cruiseSpeed,c.minDiveSpeed,c.maxDiveSpeed)
-                    local seconds = (formation.entryAt-now)/1000
-                    local correction = seconds > 0 and clamp(entryRemaining/seconds-nominal,-4,4) or 4
-                    local speedTarget = clamp(nominal+correction,c.minDiveSpeed,c.maxDiveSpeed)
-                    -- Hold tuned power at the setpoint, but honor the installed hard ceiling.
-                    throttle = c.cruiseThrottle+c.throttleGain*(speedTarget-s.speed)
-                    throttleCutoff = c.maxDiveSpeed
-                end
-            end
-            if phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= throttleCutoff then
+            if phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= c.cruiseSpeed then
                 throttle = 0
             end
             local surfaces, bearingFeedForward
-            if not formation and c.attitude and targetAvailable
+            if c.attitude and targetAvailable
                 and (not approachSteering or (c.coordinate and phase == "CRUISE"))
-                and (phase == "TURN" or phase == "ALIGN" or phase == "CRUISE")
+                and (phase == "TURN" or phase == "ALIGN" or phase == "CRUISE"
+                    or (formation and phase == "CLIMB"))
                 and targetDistance > c.diveEntryDistance
                 and s.speed >= (attitudeStep and 20 or c.minTurnSpeed) and s.speed <= c.maxDiveSpeed
                 and clearance >= c.clearanceMargin+c.turnFloorMargin and math.abs(desiredPitch) <= 25
@@ -1346,6 +1304,11 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                     if result then
                         surfaces,bank,desiredPitch = result,demand.bank,attitudePitch
                         bearingFeedForward = attitudeMotion and attitudeMotion.headingRate
+                        if formation and not fleetAttitudeEngaged then
+                            fleetAttitudeEngaged = true
+                            local message = "Fleet quaternion guidance engaged in " .. phase
+                            if log then log(totalTicks,"STEERING",message) else print(message) end
+                        end
                     end
                 end
             end
@@ -1666,6 +1629,10 @@ local function main(mode, side, dropProfile, diveStyle, extra)
                             c.smallBombRecoveryHeight,releaseHeight,c.recoveryLoss))
                 end
             end
+        end
+        if c.formation and not c.attitude then
+            local warning = "Fleet quaternion guidance unavailable; using fallback steering"
+            if log then log(0,"START",warning) else print(warning) end
         end
         local start = telemetry(c)
         local route = routeFor(c,start.pos,start.track)

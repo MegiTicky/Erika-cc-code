@@ -110,39 +110,74 @@ print("F6F formation ROM forwarding and timing storage checks passed")
 
 local function replay(options)
     local i, now, pulses, entries = 1, utc, 0, {}
-    local commands, outputs, lines, logs = {}, {}, {}, {}
+    local commands, outputs, lines, logs, steps = {}, {}, {}, {}, {}
     local c = dofile("autoPilotF6F.config.lua")
-    c.forward, c.stableTicks, c.releaseTolerance = "+z", 2, 20
-    c.minDiveSpeed, c.maxDiveSpeed = options.minSpeed or c.minDiveSpeed, options.maxSpeed or c.maxDiveSpeed
+    c.forward, c.stableTicks, c.releaseTolerance = options.plusX and "+x" or "+z", 2, 20
     local frames = {
-        {x=0,y=160,z=-440}, {x=6,y=180,z=-438},  -- climb toward the assigned centerline
-        {x=0,y=204,z=-430}, {x=0,y=204,z=-400},
-        {x=0,y=204,z=-196}, {x=options.atGate or 0,y=204,z=-194,vy=-2},
-        {x=options.inDive or 7,y=options.pullout and 145 or 197,z=-172,vy=-14,vx=options.vx},
+        {x=0,y=160,z=-440}, {x=6,y=180,z=-438},
+        {x=options.offAxis or 0,y=204,z=-430}, {x=0,y=204,z=-400},
+        {x=0,y=204,z=-196}, {x=0,y=204,z=-194,vy=-2,vx=options.unaligned and 14 or nil},
+        {x=7,y=options.pullout and 145 or 197,z=-172,vy=-14},
         {x=0,y=171,z=-81,vy=-40}, -- valid virtual release
-        {x=0,y=204,z=20,vy=1}, {x=6,y=204,z=60}, {x=0,y=204,z=521},
+        {x=options.recoverX or 0,y=204,z=20,vy=1}, {x=6,y=204,z=60}, {x=0,y=204,z=521},
     }
+    if options.unaligned then
+        table.insert(frames,7,{x=0,y=204,z=-190})
+        table.insert(frames,8,{x=0,y=204,z=-185})
+    end
+    if options.plusX then
+        frames[1].vz = 30 -- Rotate below quaternion turn speed.
+        frames[2].x = 50
+        frames[3].vx, frames[4].vx = 14, 14 -- Turn while still closing on the target.
+    end
     local env = setmetatable({}, {__index=_G})
-    env.fs = {combine=function(_,name) return name end,exists=function() return false end,
+    local hasAttitude = options.plusX and not options.noAttitude
+    env.fs = {combine=function(_,name) return name end,
+        exists=function(name) return hasAttitude and name == "f6fAttitude.lua" end,
         open=function() return {writeLine=function(line) lines[#lines+1]=line end,
             flush=function() end,close=function() end} end}
     env.commands = {}
-    env.loadfile = function(path) assert(path == "autoPilotF6F.config.lua"); return function() return c end end
+    env.loadfile = function(path)
+        if path == "autoPilotF6F.config.lua" then return function() return c end end
+        assert(hasAttitude and path == "f6fAttitude.lua",path)
+        return function()
+            local attitude = dofile(path)
+            return {new=function(config)
+                local controller = attitude.new(config)
+                return {step=function(state,desired,dt,motion)
+                    local result,demand = controller.step(state,desired,dt,motion)
+                    steps[i] = {desired=desired,demand=demand,motion=motion}
+                    return result,demand
+                end}
+            end}
+        end
+    end
     env.print = function(line) logs[#logs+1] = line end
     env.redstone = {setAnalogOutput=function(side,power) outputs[side] = power end,
         setOutput=function(_,value) if value then pulses=pulses+1 end end}
+    local function pitch() return math.rad(frames[i].vy and frames[i].vy < 0 and -25 or 0) end
     env.ship = {getWorldspacePosition=function() return frames[i] end,
-        getVelocity=function() return {x=frames[i].vx or 0,y=frames[i].vy or 0,z=40} end,
+        getVelocity=function() return {x=frames[i].vx or 0,y=frames[i].vy or 0,z=frames[i].vz or 40} end,
         getOmega=function() return {x=0,y=0,z=0} end,
         getTransformationMatrix=function()
-            local pitch = math.rad(frames[i].vy and frames[i].vy < 0 and -25 or 0)
-            return {{1,0,0},{0,math.cos(pitch),math.sin(pitch)},{0,-math.sin(pitch),math.cos(pitch)}}
+            local s, c = math.sin(pitch()), math.cos(pitch())
+            -- As in the north-turn replay, rotate the +X nose toward +Z by -90 degrees about Y.
+            if options.plusX then return {{0,0,-1},{s,c,0},{c,-s,0}} end
+            return {{1,0,0},{0,c,s},{0,-s,c}}
         end}
+    if options.plusX then
+        env.ship.getQuaternion = function()
+            local y, z = -math.pi/4, pitch()/2
+            return {x=math.sin(y)*math.sin(z),y=math.sin(y)*math.cos(z),
+                z=math.cos(y)*math.sin(z),w=math.cos(y)*math.cos(z)}
+        end
+    end
     env.os = {epoch=function() return now end,startTimer=function() return 1 end,pullEventRaw=function()
         commands[i] = commands[i] or {}
         commands[i].roll = (outputs.right or 0)-(outputs.left or 0)
         commands[i].pitch = (outputs.top or 0)-(outputs.bottom or 0)
-        i, now = i+1, now+50
+        i = i+1
+        now = now+(i == 4 and options.gapAtTurn or 50)
         if frames[i] then return "timer",1 end
         return "terminate"
     end}
@@ -159,15 +194,23 @@ local function replay(options)
         end,close=function() end},
     })
     assert(pulses == 0,"Formation dry flight pulsed a release output")
-    return outcome, commands, entries, table.concat(logs,"\n"), lines
+    return outcome, commands, entries, table.concat(logs,"\n"), lines, steps
 end
 
-local outcome, control, entries, trace, lines = replay({eta=3000})
-assert(#entries == 1 and entries[1] == utc+250,"Expected one true dive-entry callback, not the planned UTC")
-assert(control[2].roll > 0 and control[2].roll <= 8,"Climb must use a bounded lane correction")
-assert(control[4].throttle == 14,"Late cruise must add no more than 4 blocks/s to its demand")
-assert(control[7].roll > 0 and control[7].rudder == 0,"Dive must steer toward the lane centerline")
-assert(outcome == "Departure complete." and control[10].roll > 0,trace)
+local function assertNoLaneAbort(lines)
+    for _, line in ipairs(lines) do
+        for _, reason in ipairs({"outside formation lane","formation entry reached during climb",
+            "formation approach not stable at entry"}) do
+            assert(not line:find(reason,1,true),"Lane metadata aborted target approach: "..line)
+        end
+    end
+end
+
+local outcome, control, entries, trace, lines = replay({eta=3000,offAxis=30})
+assertNoLaneAbort(lines)
+assert(#entries == 1 and entries[1] == utc+250,"Off-axis flight must reacquire and enter on the actual tick")
+assert(control[7].roll > 0,"Fixed-coordinate dive must steer toward the target")
+assert(outcome == "Departure complete.",trace)
 local checkedDive, impactColumn = false, nil
 for _,line in ipairs(lines) do
     local fields = {}
@@ -184,22 +227,39 @@ for _,line in ipairs(lines) do
 end
 assert(checkedDive,"Missing dive guidance log sample")
 
-local _, early = replay({eta=25000})
-assert(early[4].throttle == 6,"Early cruise must subtract no more than 4 blocks/s from its demand")
-local _, matched = replay({eta=5275})
-assert(math.abs(matched[4].throttle-10) < 0.001,"Matching the planned ETA should command nominal cruise")
-local _, limitedFast = replay({eta=3000,maxSpeed=42})
-local _, limitedSlow = replay({eta=25000,minSpeed=38})
-assert(limitedFast[4].throttle == 12 and limitedSlow[4].throttle == 8,
-    "ETA correction must respect installed minimum and maximum speeds")
+local _, early = replay({eta=25000,offAxis=30})
+assert(control[4].throttle == early[4].throttle,"Compatibility ETA must not change cruise demand")
 
-outcome, control, entries, trace = replay({eta=25000,atGate=13})
-assert(#entries == 0 and outcome == "Recovered without release.",trace)
-assert(control[6].pitch > 0 and control[6].roll > 0 and not trace:find("EXTEND",1,true),trace)
-outcome, control, entries, trace = replay({eta=25000,inDive=11.9,vx=2})
-assert(#entries == 1 and outcome == "Recovered without release.",trace)
-assert(control[7].pitch > 0 and control[7].roll > 0 and not trace:find("EXTEND",1,true),trace)
-outcome, _, entries, trace = replay({eta=25000,pullout=true})
+outcome, _, entries, trace, lines = replay({eta=25000,unaligned=true})
+assertNoLaneAbort(lines)
+assert(#entries == 1 and entries[1] == utc+350,
+    "An unaligned in-range frame must wait for two stable closing frames: "..trace)
+
+outcome, control, entries, trace = replay({eta=25000,pullout=true,recoverX=30})
 assert(#entries == 1 and outcome == "Recovered without release."
-    and trace:find("pullout clearance limit",1,true) and not trace:find("EXTEND",1,true),trace)
-print("F6F formation lane guidance, cruise ETA, and dry recovery checks passed")
+    and control[7].pitch > 0 and trace:find("pullout clearance limit",1,true)
+    and not trace:find("EXTEND",1,true),trace)
+print("F6F formation target reacquisition, entry, and dry recovery checks passed")
+
+local _, _, westEntries, westTrace, westLines, west = replay({eta=3000,plusX=true,offAxis=30})
+local _, _, _, _, _, east = replay({eta=3000,plusX=true,offAxis=-30})
+assert(west[3] and east[3],"Expected shared quaternion guidance during fleet TURN")
+assert(west[3].demand.heading > east[3].demand.heading and west[3].motion and east[3].motion,
+    "Changing only lateral position must shift the desired quaternion toward the target with bearing feedforward")
+assert(west[2] and west[2].demand.heading > 0,"CLIMB must aim the shared quaternion toward the target")
+assert(#westEntries == 1 and westEntries[1] == utc+250 and west[4]
+    and not west[1] and not west[6] and not west[7] and not west[9],
+    "Quaternion approach must not run during takeoff, dive, or departure: "..westTrace)
+local _, engagementCount = table.concat(westLines,"\n"):gsub("Fleet quaternion guidance engaged","")
+assert(engagementCount == 1,"Log quaternion engagement only once per flight")
+
+local _, _, _, delayedTrace, _, delayed = replay({eta=3000,plusX=true,offAxis=30,gapAtTurn=400})
+assert(delayed[3] and not delayed[4] and delayedTrace:find("flight control delayed",1,true),
+    "Unsafe control gap must prevent quaternion guidance and trigger physical recovery")
+
+local fallbackOutcome, fallbackControls, _, _, fallbackLines, fallback =
+    replay({eta=3000,plusX=true,offAxis=30,noAttitude=true})
+local _, warningCount = table.concat(fallbackLines,"\n"):gsub("Fleet quaternion guidance unavailable","")
+assert(warningCount == 1 and not next(fallback) and fallbackControls[2].roll > 0
+    and fallbackOutcome == "Departure complete.","Unavailable quaternion guidance must warn once and keep target steering")
+print("F6F formation shared quaternion guidance, safety guards, and fallback checks passed")
