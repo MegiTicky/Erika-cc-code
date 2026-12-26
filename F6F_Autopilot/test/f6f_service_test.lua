@@ -19,6 +19,23 @@ assert(not service.assignment(assignment,60001))
 assignment[1] = "2"
 assert(not service.assignment(assignment,2000))
 
+local function decodePasted(mode, ...)
+    return service.assignment({"1","f6f_2289","60000","-3.25","12.9999","2.5","45","launch",mode,...},2000)
+end
+local live = assert(decodePasted("pasted","6.5","64000"),"Live pasted formation must decode")
+assert(not live.existing and not live.dryRun and not live.testDeparture)
+assert(live.formation.halfWidth == 6.5 and live.formation.entryAt == 64000)
+local dry = assert(decodePasted("pasted-dry","6.5","64000"))
+assert(dry.dryRun and dry.testDeparture and dry.formation.halfWidth == 6.5 and dry.formation.entryAt == 64000)
+local oldLive, oldDry, oldTest = assert(decodePasted("pasted")), assert(decodePasted("pasted-dry")),
+    assert(decodePasted("test"))
+assert(not oldLive.dryRun and not oldLive.testDeparture and not oldLive.formation)
+assert(oldDry.dryRun and oldDry.testDeparture and not oldDry.formation)
+assert(oldTest.dryRun and not oldTest.testDeparture and not oldTest.formation)
+assert(not decodePasted("test","6.5","64000") and not decodePasted("existing","6.5","64000"))
+assert(not decodePasted("pasted","6.5") and not decodePasted("pasted","0","64000")
+    and not decodePasted("pasted","6.5","64000.5"))
+
 local function runTail(shipId, events)
     local power, steering, now = nil,nil,1000
     local offer, ack
@@ -89,7 +106,7 @@ print("F6F coordinate raycast, assignment and isolated tail watchdog tests passe
 
 -- Exercise both ROMs across the takeoff-to-climb power change. Deliver
 -- modem messages synchronously so a lost ACK here cannot be network lag.
-local function testClimbLink()
+local function testClimbLink(liveFormation)
     local now, power, lastAck = 1000, 0, 0
     local radio, tail
     local function deliver(receiver, channel, reply, packet)
@@ -125,7 +142,7 @@ local function testClimbLink()
         assert(coroutine.resume(radio))
         loop()
     end}
-    local registered = false
+    local registered, formationWrites = false, {}
     main.commands = {exec=function(command)
         if command == "data get storage f6f:coordinate_service testPastes.f6f_456.expiry" then
             return true,{'value: "60000"'}
@@ -136,20 +153,34 @@ local function testClimbLink()
             registered=true
         end
         if command:find(".assignment",1,true) then
-            return true,{'data "1|f6f_13|60000|4700|18|5609|0|launch|existing"'}
+            local wire = liveFormation and "f6f_456|60000|4700|18|5609|0|launch|pasted|6.5|64000"
+                or "f6f_13|60000|4700|18|5609|0|launch|existing"
+            return true,{'data "1|'..wire..'"'}
         end
+        local formation = command:match("^data modify storage f6f:coordinate_service ships%.s13%.formation set value '(.+)'$")
+        if formation then formationWrites[#formationWrites+1] = formation end
         return true,{}
     end}
-    main.sleep = function(seconds) now=now+seconds*1000 end
+    main.sleep = function(seconds)
+        if seconds == 0.25 then return coroutine.yield() end -- End the fixture on an idle service poll.
+        now=now+seconds*1000
+    end
     local loadProgram = main.loadfile
     local config = loadProgram("autoPilotF6F.config.lua")()
     local checked = false
     main.loadfile = function(name)
         if name ~= "autoPilotF6F.lua" then return loadProgram(name) end
         return function(flight)
+            if liveFormation then
+                assert(not flight.existing and not flight.dryRun and not flight.testDeparture)
+                assert(flight.formation.halfWidth == 6.5 and flight.formation.entryAt == 64000)
+            else
+                assert(flight.existing and not flight.formation and not flight.onDiveEntry)
+            end
             flight.onTakeoff()
             flight.link.update(now,15,0)
             flight.onAirborne()
+            local airborneAt = now
             local before = lastAck
             for i=1,12 do
                 now = now+100
@@ -160,6 +191,15 @@ local function testClimbLink()
             now=now+100
             flight.link.update(now,-2,0)
             assert(lastAck==before+13 and power==0)
+            if liveFormation then
+                flight.onDiveEntry(now)
+                flight.onDiveEntry(now+100)
+                assert(#formationWrites == 2)
+                assert(formationWrites[1] == ("f6f_456|%.0f|0"):format(airborneAt))
+                assert(formationWrites[2] == ("f6f_456|%.0f|%.0f"):format(airborneAt,now))
+            else
+                assert(#formationWrites == 0)
+            end
             checked=true
             coroutine.yield()
         end
@@ -167,9 +207,10 @@ local function testClimbLink()
     local mission = coroutine.create(function() main.loadfile("f6fRom.lua")("main","test") end)
     local ok,err = coroutine.resume(mission)
     assert(ok,err)
-    assert(registered and checked)
+    assert(registered and checked,"Paired ROM did not launch the assignment")
 end
 testClimbLink()
+testClimbLink(true)
 
 local function runDispatcher(mode,targetOnly,scenario)
     local testFlight = mode == "spawn-test"

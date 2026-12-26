@@ -114,7 +114,8 @@ function service.assignment(fields, now)
     local formation
     if #fields == 11 then
         local halfWidth, entryAt = tonumber(fields[10]), tonumber(fields[11])
-        if fields[9] ~= "pasted-dry" or not (halfWidth and halfWidth > 0 and halfWidth < math.huge)
+        if (fields[9] ~= "pasted" and fields[9] ~= "pasted-dry")
+            or not (halfWidth and halfWidth > 0 and halfWidth < math.huge)
             or not service.number(entryAt,1,9007199254740991) or entryAt%1 ~= 0 then return end
         formation = {halfWidth=halfWidth,entryAt=entryAt}
     end

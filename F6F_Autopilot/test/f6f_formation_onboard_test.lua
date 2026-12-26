@@ -10,7 +10,10 @@ local request = assert(service.assignment(fields,utc),"Valid formation assignmen
 assert(request.formation.halfWidth == 12 and request.formation.entryAt == utc+25000 and request.dryRun)
 fields[8] = "prepare"
 assert(service.assignment(fields,utc).formation.entryAt == utc+25000)
-for _, source in ipairs({"existing","pasted","test"}) do
+fields[9] = "pasted"
+local live = assert(service.assignment(fields,utc),"Live pasted formation rejected")
+assert(live.formation.halfWidth == 12 and live.formation.entryAt == utc+25000 and not live.dryRun)
+for _, source in ipairs({"existing","test"}) do
     fields[9] = source
     assert(not service.assignment(fields,utc),"Formation allowed from "..source)
 end
@@ -32,13 +35,13 @@ assert(not storageService.assignment(storageService.get("ships.s13.assignment"),
     "Blank formation fields must not silently turn into a single-flight assignment")
 print("F6F formation assignment checks passed")
 
-local function testRom(formation)
+local function testRom(formation, live)
     local env = setmetatable({}, {__index=_G})
     local now, receiver = utc, nil
     local path = "ships.s13"
     local storage, reports = {}, {}
     storage[path..".assignment"] = table.concat({"1","f6f_42",tostring(utc+60000),"2","63","0","0",
-        "launch","pasted-dry", formation and "12" or nil, formation and tostring(utc+25000) or nil},"|")
+        "launch",live and "pasted" or "pasted-dry", formation and "12" or nil, formation and tostring(utc+25000) or nil},"|")
     env.fs = {getDir=function() return "" end,combine=function(_,file) return file end}
     env.shell = {getRunningProgram=function() return "f6fRom.lua" end}
     env.ship = {getId=function() return 13 end,getName=function() return "f6f_42-0" end,
@@ -76,7 +79,7 @@ local function testRom(formation)
         if name ~= "autoPilotF6F.lua" then return setfenv(assert(loadfile(name)),env) end
         return function(flight)
             assert((flight.formation ~= nil) == formation,"ROM did not forward formation assignment")
-            assert(flight.dryRun and flight.testDeparture)
+            assert(flight.dryRun == (not live) and flight.testDeparture == (not live))
             if formation then assert(flight.formation.halfWidth == 12 and flight.formation.entryAt == utc+25000) end
             now = now+223
             airborneAt = now
@@ -105,11 +108,12 @@ local function testRom(formation)
 end
 
 testRom(true)
+testRom(true,true)
 testRom(false)
 print("F6F formation ROM forwarding and timing storage checks passed")
 
 local function replay(options)
-    local i, now, pulses, entries = 1, utc, 0, {}
+    local i, now, pulses, entries = 1, utc, {}, {}
     local commands, outputs, lines, logs, steps = {}, {}, {}, {}, {}
     local c = dofile("autoPilotF6F.config.lua")
     c.forward, c.stableTicks, c.releaseTolerance = options.plusX and "+x" or "+z", 2, 20
@@ -129,6 +133,12 @@ local function replay(options)
         frames[1].vz = 30 -- Rotate below quaternion turn speed.
         frames[2].x = 50
         frames[3].vx, frames[4].vx = 14, 14 -- Turn while still closing on the target.
+    end
+    frames[4].z = -(options.cruiseRange or 400)
+    frames[4].vz = options.cruiseSpeed
+    if options.live and not options.pullout then
+        -- Wait for the original 200 ms second-release delay before departing.
+        for _=1,5 do table.insert(frames,9,frames[9]) end
     end
     local env = setmetatable({}, {__index=_G})
     local hasAttitude = options.plusX and not options.noAttitude
@@ -154,7 +164,7 @@ local function replay(options)
     end
     env.print = function(line) logs[#logs+1] = line end
     env.redstone = {setAnalogOutput=function(side,power) outputs[side] = power end,
-        setOutput=function(_,value) if value then pulses=pulses+1 end end}
+        setOutput=function(side,value) if value then pulses[side]=(pulses[side] or 0)+1 end end}
     local function pitch() return math.rad(frames[i].vy and frames[i].vy < 0 and -25 or 0) end
     env.ship = {getWorldspacePosition=function() return frames[i] end,
         getVelocity=function() return {x=frames[i].vx or 0,y=frames[i].vy or 0,z=frames[i].vz or 40} end,
@@ -183,8 +193,8 @@ local function replay(options)
     end}
     local outcome
     setfenv(assert(loadfile("autoPilotF6F.lua")),env)({coordinate={x=0,y=63,z=0}, heading=0,
-        dryRun=true,testDeparture=true,programDir="",
-        formation={halfWidth=12,entryAt=utc+options.eta},
+        dryRun=not options.live,testDeparture=not options.live,programDir="",
+        formation={halfWidth=12,entryAt=options.eta and utc+options.eta},
         onAirborne=function() assert(i==1) end,
         onDiveEntry=function(at) entries[#entries+1] = at end,
         onComplete=function(value) outcome = value end,
@@ -193,8 +203,8 @@ local function replay(options)
             return rudder,throttle,at
         end,close=function() end},
     })
-    assert(pulses == 0,"Formation dry flight pulsed a release output")
-    return outcome, commands, entries, table.concat(logs,"\n"), lines, steps
+    assert(options.live or not next(pulses),"Formation dry flight pulsed a release output")
+    return outcome, commands, entries, table.concat(logs,"\n"), lines, steps, pulses
 end
 
 local function assertNoLaneAbort(lines)
@@ -227,8 +237,25 @@ for _,line in ipairs(lines) do
 end
 assert(checkedDive,"Missing dive guidance log sample")
 
-local _, early = replay({eta=25000,offAxis=30})
-assert(control[4].throttle == early[4].throttle,"Compatibility ETA must not change cruise demand")
+local _, early, earlyEntries = replay({eta=25000,offAxis=30,cruiseSpeed=35})
+assert(control[4].throttle > early[4].throttle and early[4].throttle == 5,
+    "Slow level cruise must target 30 blocks/s at a measured 35 blocks/s")
+assert(earlyEntries[1] == utc+250 and early[6].throttle == control[6].throttle,
+    "An early aircraft must enter when physically ready and leave dive power unchanged")
+
+local _, onTime = replay({eta=5000})
+local _, closer = replay({eta=5000,cruiseRange=390})
+local _, later = replay({eta=5000,gapAtTurn=250})
+assert(closer[4].throttle < onTime[4].throttle and onTime[4].throttle < later[4].throttle,
+    "Pacing must use range remaining to dive entry and current UTC time")
+
+local late, catchup, lateEntries = replay({eta=100,cruiseSpeed=65})
+assert(catchup[4].throttle == 5 and #lateEntries == 1 and late == "Departure complete.",
+    "A schedule missed in flight must ask for no more than 60 blocks/s without aborting")
+local missing, nominal = replay({})
+local stale, expired = replay({eta=-5000})
+assert(missing == "Departure complete." and stale == missing and expired[4].throttle == nominal[4].throttle,
+    "A schedule already stale at startup must fly the same as a missing ETA")
 
 outcome, _, entries, trace, lines = replay({eta=25000,unaligned=true})
 assertNoLaneAbort(lines)
@@ -241,7 +268,14 @@ assert(#entries == 1 and outcome == "Recovered without release."
     and not trace:find("EXTEND",1,true),trace)
 print("F6F formation target reacquisition, entry, and dry recovery checks passed")
 
-local _, _, westEntries, westTrace, westLines, west = replay({eta=3000,plusX=true,offAxis=30})
+local liveOutcome, _, liveEntries, liveTrace, _, _, livePulses = replay({eta=25000,live=true})
+assert(liveOutcome == "Departure complete." and #liveEntries == 1
+    and livePulses.back == 1 and livePulses.front == 1,liveTrace)
+local guardedOutcome, _, _, guardedTrace, _, _, guardedPulses = replay({eta=25000,live=true,pullout=true})
+assert(guardedOutcome == "Recovered without release." and not next(guardedPulses),guardedTrace)
+print("F6F live formation release and pullout checks passed")
+
+local _, westControls, westEntries, westTrace, westLines, west = replay({eta=3000,plusX=true,offAxis=30})
 local _, _, _, _, _, east = replay({eta=3000,plusX=true,offAxis=-30})
 assert(west[3] and east[3],"Expected shared quaternion guidance during fleet TURN")
 assert(west[3].demand.heading > east[3].demand.heading and west[3].motion and east[3].motion,
@@ -252,6 +286,9 @@ assert(#westEntries == 1 and westEntries[1] == utc+250 and west[4]
     "Quaternion approach must not run during takeoff, dive, or departure: "..westTrace)
 local _, engagementCount = table.concat(westLines,"\n"):gsub("Fleet quaternion guidance engaged","")
 assert(engagementCount == 1,"Log quaternion engagement only once per flight")
+local _, gentleControls, _, _, _, gentle = replay({eta=25000,plusX=true,offAxis=30})
+assert(gentle[2] and gentleControls[2].throttle < westControls[2].throttle,
+    "Quaternion guidance must retain the fleet speed demand")
 
 local _, _, _, delayedTrace, _, delayed = replay({eta=3000,plusX=true,offAxis=30,gapAtTurn=400})
 assert(delayed[3] and not delayed[4] and delayedTrace:find("flight control delayed",1,true),

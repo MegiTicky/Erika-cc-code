@@ -84,7 +84,7 @@ aircraft does need a bundle that understands the fleet assignment format.
 
 ```text
 f6f/f6fDispatchFleet spotter [heading]
-f6f/f6fDispatchFleet dry-run <center-x> <impact-y> <center-z> <heading>
+f6f/f6fDispatchFleet coordinate <center-x> <impact-y> <center-z> <heading>
 f6f/f6fDispatchFleet resume
 ```
 
@@ -94,24 +94,26 @@ confirmed world-block hit, including its elevation, is the common target for
 all five sorties. Omit the heading to choose a random spawn side; heading 0
 approaches from −Z and heading 90 from +X. The offsets distinguish paste
 points, not flight lanes. Only the target must be in the configured area. Use
-`dry-run` to enter the point and elevation without a spotter.
+`coordinate` to enter the point and elevation without a spotter.
 
-Both fleet entry points are dry-run only: neither release output fires. The
-dispatcher launches one aircraft at a time and waits for its exact-name cleanup
-and the three-second paste gap before launching the next. Spawn points are not
-pre-checked for blocks or unrelated ships. Each aircraft has 30 seconds after
-paste to register and 30 seconds after assignment to report flight start. There
-is no shared arrival schedule. `resume` monitors and retries existing cleanup
-without launching another aircraft.
+Both fleet launch modes allow normal in-game release when the onboard checks
+pass. The dispatcher starts each paste three seconds after the previous paste
+completes, without waiting for registration, flight, or exact-name cleanup.
+Spawn points are not pre-checked for blocks or unrelated ships. Each aircraft
+has 30 seconds after paste to register and 30 seconds after assignment to report
+flight start. `resume` monitors and retries existing cleanup without launching
+another aircraft.
 
 The onboard controller steers to the target with the shared quaternion approach
 when orientation, speed and clearance allow it. A bad heading or missed
 alignment can be corrected in normal flight; neither triggers a lane recovery.
 It still needs a stable approach to enter the dive, and terrain safeguards and
-physical pullout still apply. The dispatcher CSV records paste, registration,
-flight-start and dive-entry events, and reports drift as a diagnostic. Older
-concurrent simulation scenarios are regression cases, not the current launch
-policy. The desktop fit does not validate actual VMod paste or ROM startup.
+physical pullout still apply. Each aircraft paces toward a nominal approach time
+with a 30–60 blocks/s cruise target; turn and dive checks retain their own
+speed limits. Approach times are staggered by two seconds and are not hard
+entry deadlines. The dispatcher CSV records paste, registration, flight-start,
+and dive-entry events. The desktop fit does not validate actual VMod paste or
+ROM startup.
 
 ## ROM commands
 

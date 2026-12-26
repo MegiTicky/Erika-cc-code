@@ -681,6 +681,11 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local attitudeSpeedTrim = 0
     local shipMotion = {}
     local startedAt = os.epoch("utc")
+    local entryAt = formation and formation.entryAt
+    -- A schedule already expired at startup is stale. If we fall behind an
+    -- initially usable schedule, keep flying and ask for catch-up speed instead.
+    local paceMax = math.min(60,c.maxDiveSpeed)
+    if not finite(entryAt) or entryAt <= startedAt or paceMax < 30 then entryAt = nil end
     local phaseStartedAt, stoppedSince = startedAt, nil
     local function enter(nextPhase, reason)
         phase, stable = nextPhase, 0
@@ -1269,7 +1274,20 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             else
                 bank = clamp(signedAngle(desiredTrack-s.yaw)*0.5,-8,8)
             end
-            if phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= c.cruiseSpeed then
+            local paceSpeed
+            if entryAt and targetAvailable and (phase == "CLIMB" or phase == "TURN" or phase == "CRUISE") then
+                local seconds = (entryAt-now)/1000
+                local remaining = math.max(0,targetDistance-c.diveEntryDistance)
+                local paceMin = math.max(30,c.minTurnSpeed)
+                if phase == "CRUISE" then
+                    -- Slow down farther out, but build speed for a valid dive entry.
+                    local readiness = 1-clamp(remaining/c.diveEntryDistance,0,1)
+                    paceMin = 30+readiness*math.max(0,c.minDiveSpeed-30)
+                end
+                if paceMin <= paceMax then
+                    paceSpeed = seconds > 0 and clamp(remaining/seconds,paceMin,paceMax) or paceMax
+                end
+            elseif phase ~= "TAKEOFF" and phase ~= "RECOVER" and s.speed >= c.cruiseSpeed then
                 throttle = 0
             end
             local surfaces, bearingFeedForward
@@ -1314,7 +1332,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             if surfaces then
                 -- Match the flight test's speed hold and neutral rudder.
-                local speedError = math.min(46.9,c.maxDiveSpeed)-s.speed
+                local speedError = (paceSpeed or math.min(46.9,c.maxDiveSpeed))-s.speed
                 local speedDemand = 10+speedError+attitudeSpeedTrim
                 if (speedDemand < 15 or speedError < 0) and (speedDemand > 0 or speedError > 0) then
                     attitudeSpeedTrim = clamp(attitudeSpeedTrim+0.5*speedError*gap,-10,5)
@@ -1323,6 +1341,10 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
                 approachRudder = 0
             else
                 attitudeStep,attitudeSpeedTrim = nil,0
+                if paceSpeed and not (phase == "TURN" and link and s.speed < 20) then
+                    local limit = phase == "TURN" and link and 8 or 15
+                    throttle = clamp(c.cruiseThrottle+c.throttleGain*(paceSpeed-s.speed),0,limit)
+                end
             end
             local rudder, sentThrottle, lastSend
             if link then
@@ -1533,7 +1555,7 @@ local function main(mode, side, dropProfile, diveStyle, extra)
         c.disposable = c.freshPaste and (not dryRun or production.testDeparture == true)
         if c.freshPaste then c.approachHeading = production.heading end
         if production.formation then
-            assert(dryRun and c.freshPaste and production.testDeparture == true,"Formation requires a pasted dry run")
+            assert(c.freshPaste,"Formation requires a pasted aircraft")
             c.formation, c.onDiveEntry = production.formation, production.onDiveEntry
         end
     end
