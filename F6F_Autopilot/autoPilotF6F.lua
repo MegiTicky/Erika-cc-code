@@ -841,7 +841,6 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             if phase ~= "TAKEOFF" and (phase ~= "RECOVER" or retryPending) then
                 local fault, faultHeight
                 if survey.stats.error then fault = "terrain scanner failed: " .. survey.stats.error
-                elseif gap > c.controlDelay then fault = "flight control delayed"
                 elseif phase ~= "DEPART" and now-startedAt >= c.flightTimeout*1000 then fault = "flight timeout"
                 elseif not localTop then fault = "outside surveyed terrain"
                 elseif flat and clearedStart and s.pos.y <= flatFloor+delayLoss then

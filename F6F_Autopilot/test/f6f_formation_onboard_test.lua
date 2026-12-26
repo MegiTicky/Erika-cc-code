@@ -290,9 +290,11 @@ local _, gentleControls, _, _, _, gentle = replay({eta=25000,plusX=true,offAxis=
 assert(gentle[2] and gentleControls[2].throttle < westControls[2].throttle,
     "Quaternion guidance must retain the fleet speed demand")
 
-local _, _, _, delayedTrace, _, delayed = replay({eta=3000,plusX=true,offAxis=30,gapAtTurn=400})
-assert(delayed[3] and not delayed[4] and delayedTrace:find("flight control delayed",1,true),
-    "Unsafe control gap must prevent quaternion guidance and trigger physical recovery")
+local delayedOutcome, _, delayedEntries, delayedTrace, _, delayed =
+    replay({eta=3000,plusX=true,offAxis=30,gapAtTurn=3386})
+assert(delayed[3] and not delayed[4],"A delayed frame must fall back from quaternion guidance")
+assert(#delayedEntries == 1 and delayedOutcome == "Departure complete.",
+    "A control gap alone must not abort an airborne approach: "..delayedTrace)
 
 local fallbackOutcome, fallbackControls, _, _, fallbackLines, fallback =
     replay({eta=3000,plusX=true,offAxis=30,noAttitude=true})
