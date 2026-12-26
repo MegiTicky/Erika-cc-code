@@ -137,13 +137,28 @@ local function runMain()
         return healthy()
     end
     local lastSend, rudder, sentThrottle, flying
+    local retryAt, discoveryAt
     local owned = "ships.s" .. id
     local link = {
         update=function(now,throttle,slip,approachRudder)
             assert(not multiple,"Multiple tails answered during flight")
             if not healthy() then
-                error(("Tail acknowledgement timed out (%d ms, last ack %d, sent %d)")
-                    :format(lastAck and service.now()-lastAck or -1,ackSequence,sequence),0)
+                if not discoveryAt or now >= discoveryAt then
+                    -- Forget stale offers and ACKs; a rebooted tail may have a new token.
+                    turret,lastAck,ackSequence = nil,nil,sequence
+                    retryAt,discoveryAt = now,now+1000
+                end
+                if now >= retryAt then
+                    retryAt = now+200
+                    status("Tail link lost. Retrying pairing...")
+                    send("hello",{main=session})
+                    if turret and not multiple then control(0,0) end
+                end
+                return 0,nil,nil
+            end
+            if discoveryAt then
+                retryAt,discoveryAt,lastSend,rudder = nil,nil,nil,0
+                status("Tail link restored. Resuming flight control.")
             end
             if not lastSend or now-lastSend >= 100 then
                 local correction = slip and math.min(math.max((math.abs(slip)-2)*0.5,0),5) or 0
@@ -211,6 +226,7 @@ local function runMain()
                     end)
                     link.close()
                     flying,lastSend,rudder,sentThrottle = false,nil,nil,nil
+                    retryAt,discoveryAt = nil,nil
                     neutral()
                     local pos = ship.getWorldspacePosition()
                     local detail = ok and ({

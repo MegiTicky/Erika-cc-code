@@ -106,9 +106,9 @@ print("F6F coordinate raycast, assignment and isolated tail watchdog tests passe
 
 -- Exercise both ROMs across the takeoff-to-climb power change. Deliver
 -- modem messages synchronously so a lost ACK here cannot be network lag.
-local function testClimbLink(liveFormation)
+local function testClimbLink(liveFormation,reconnect)
     local now, power, lastAck = 1000, 0, 0
-    local radio, tail
+    local radio, tail, disconnected
     local function deliver(receiver, channel, reply, packet)
         local ok, message = coroutine.resume(receiver,"modem_message","right",channel,reply,packet)
         assert(ok,message)
@@ -125,6 +125,7 @@ local function testClimbLink(liveFormation)
         env.peripheral = {call=function() end,wrap=function() return {
             open=function() end,close=function() end,
             transmit=function(channel,reply,packet)
+                if disconnected then return end
                 if packet.kind=="ack" then lastAck=packet.sequence end
                 deliver(role=="main" and tail or radio,channel,reply,packet)
             end,
@@ -191,6 +192,28 @@ local function testClimbLink(liveFormation)
             now=now+100
             flight.link.update(now,-2,0)
             assert(lastAck==before+13 and power==0)
+            if reconnect then
+                now = now+100
+                flight.link.update(now,12,0)
+                assert(power==12,"Fixture must lose an active tail link")
+                now = now+4404
+                assert(coroutine.resume(tail,"timer",1))
+                disconnected = true
+                local previousAck = lastAck
+                for _=1,60 do
+                    now = now+100
+                    flight.link.update(now,12,0)
+                    assert(power==0 and lastAck==previousAck,"Tail must remain neutral during outage")
+                end
+                disconnected = false
+                local reacquired = false
+                for _=1,30 do
+                    now = now+100
+                    flight.link.update(now,12,0)
+                    if power==12 then reacquired = true; break end
+                end
+                assert(reacquired and lastAck>previousAck,"Flight must resume tail control after prolonged silence")
+            end
             if liveFormation then
                 flight.onDiveEntry(now)
                 flight.onDiveEntry(now+100)
@@ -211,6 +234,7 @@ local function testClimbLink(liveFormation)
 end
 testClimbLink()
 testClimbLink(true)
+testClimbLink(false,true)
 
 local function runDispatcher(mode,targetOnly,scenario)
     local testFlight = mode == "spawn-test"
