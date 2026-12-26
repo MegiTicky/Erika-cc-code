@@ -69,7 +69,7 @@ function service.get(path)
     local ok, lines = commands.exec(("data get storage %s %s"):format(service.storage, path))
     if not ok or type(lines) ~= "table" then return end
     local data = table.concat(lines," "):match([[['"]([%w_.|%-]+)['"]%s*$]])
-    if not data then return end
+    if not data or data:sub(1,1) == "|" or data:sub(-1) == "|" or data:find("||",1,true) then return end
     local fields = {}
     for value in data:gmatch("[^|]+") do fields[#fields+1] = value end
     return fields
@@ -102,7 +102,7 @@ function service.testPasteShips(request)
 end
 
 function service.assignment(fields, now)
-    if not fields or #fields ~= 9 or tonumber(fields[1]) ~= service.version then return end
+    if not fields or (#fields ~= 9 and #fields ~= 11) or tonumber(fields[1]) ~= service.version then return end
     local expiry, x, y, z, heading = tonumber(fields[3]), tonumber(fields[4]), tonumber(fields[5]),
         tonumber(fields[6]), tonumber(fields[7])
     if not fields[2]:match("^f6f_%d+$") or not service.number(expiry,now,now+300000)
@@ -111,8 +111,15 @@ function service.assignment(fields, now)
         or (fields[8] ~= "prepare" and fields[8] ~= "launch")
         or (fields[9] ~= "existing" and fields[9] ~= "pasted" and fields[9] ~= "test"
             and fields[9] ~= "pasted-dry") then return end
+    local formation
+    if #fields == 11 then
+        local halfWidth, entryAt = tonumber(fields[10]), tonumber(fields[11])
+        if fields[9] ~= "pasted-dry" or not (halfWidth and halfWidth > 0 and halfWidth < math.huge)
+            or not service.number(entryAt,1,9007199254740991) or entryAt%1 ~= 0 then return end
+        formation = {halfWidth=halfWidth,entryAt=entryAt}
+    end
     return {id=fields[2], expiry=expiry, coordinate={x=x,y=y,z=z}, heading=heading,
-        phase=fields[8], existing=fields[9] == "existing",
+        phase=fields[8], existing=fields[9] == "existing", formation=formation,
         dryRun=fields[9] == "test" or fields[9] == "pasted-dry", testDeparture=fields[9] == "pasted-dry"}
 end
 

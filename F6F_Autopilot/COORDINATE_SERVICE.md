@@ -74,6 +74,36 @@ in the dispatcher and start it in normal mode. Confirm a coordinate with
 the spotter and watch for departure and deletion of all three islands.
 The `spawn-test` diagnostics keep the pasted aircraft for inspection.
 
+## Five-plane fleet dry run
+
+`f6fDispatchFleet.lua` is a separate ground command; keep it beside
+`f6fDispatch.lua` and `f6fService.lua`. Do not run it concurrently with the
+single-plane dispatcher. The same onboard bundle handles both assignment
+formats; the ROM commands and main/tail pairing version do not change. Each
+aircraft does need a bundle that understands the fleet assignment format.
+
+```text
+f6f/f6fDispatchFleet dry-run <center-x> <impact-y> <center-z> <heading>
+f6f/f6fDispatchFleet resume
+```
+
+Heading 0 flies toward +Z; heading 90 flies toward −X. The five parallel
+lanes start 48 blocks apart, with a ±7-block corridor around each centerline.
+The measured saved wingspan is about 13.3 blocks, but the moving schematic
+has not been collision-tested in game. The dispatcher uses 32 blocks as a
+provisional aircraft-to-aircraft separation threshold, not a certified margin.
+The 15-block virtual effect radius applies around each simulated impact,
+not around the lane center or aircraft.
+
+The fleet only accepts dry runs: neither release output fires. It waits for
+registration and slot clearance and at least three seconds after the last
+paste command returned before placing the next aircraft. A blocked slot,
+excess drift, or timing delay stops further pastes; aircraft already assigned
+can finish independently. After an interruption, `resume` monitors existing
+flights and retries cleanup without launching any more aircraft. The fleet CSV
+records paste, registration, flight-start and dive-entry events, plus maximum
+cross-track drift, sampled minimum separation and dive-entry spread.
+
 ## ROM commands
 
 Main ROM Command Computer:

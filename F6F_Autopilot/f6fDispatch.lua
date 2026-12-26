@@ -9,9 +9,13 @@ local cfg = {
     pasteYawOffset = 0, -- Stable system schematic test orientation.
     validatedSchematic = true,
     releaseEnabled = true,
+    fleetLaneSpacing = 48, -- Blocks; verify schematic envelope and measured drift in game.
+    fleetLaneHalfWidth = 7,
 }
 
 local mode, argument, shipArgument = ...
+local fleet = type(mode) == "table" and mode.fleet and mode
+if fleet then mode = nil end
 local root = fs.getDir(shell.getRunningProgram())
 local service = assert(loadfile(fs.combine(root,"f6fService.lua")))()
 local existing = mode == "existing" and service.id(argument)
@@ -50,7 +54,8 @@ local objectives = {use="f6f_spy",confirm="f6f_go",cancel="f6f_cancel"}
 local item = [[minecraft:spyglass{display:{Name:'{"text":"F6F Spotter","italic":false}'},f6f_spotter:1b}]]
 local stateFile = "/f6f-dispatch.state"
 local heartbeatTimeout = 10000
-local job, sessions, cleanup = nil, {}, {}
+local job, sessions, cleanup, batch = nil, {}, {}, nil
+local fleetGap, fleetDisplacement, fleetClearance, fleetLate = 3000,120,48,6000
 local dim = "execute in " .. cfg.dimension .. " run "
 local function run(command) return commands.exec(dim .. command) end
 local function tell(player,message)
@@ -60,7 +65,7 @@ end
 local function save()
     local tmp = stateFile..".new"
     local file = assert(fs.open(tmp,"w"))
-    file.write(textutils.serialize({active=job or false,cleanup=cleanup}))
+    file.write(textutils.serialize({active=not batch and job or false,cleanup=cleanup,batch=batch}))
     file.close()
     local previous = stateFile..".prev"
     if fs.exists(previous) then fs.delete(previous) end
@@ -74,11 +79,32 @@ if fs.exists(found) then
     local saved = textutils.unserialize(file.readAll())
     file.close()
     if type(saved) == "table" and type(saved.cleanup) == "table" then
-        cleanup, saved = saved.cleanup, saved.active
+        batch, cleanup, saved = saved.batch, saved.cleanup, saved.active
     end
     assert(saved == false or type(saved) == "table" and type(saved.chunks) == "table"
         and type(saved.id) == "string" and saved.id:match("^f6f_%d+$"),"Invalid dispatcher journal")
     job = saved or nil
+end
+assert(not batch or fleet, "A fleet is pending; run f6fDispatchFleet resume")
+assert(not fleet or not job, "Finish the existing single-aircraft dispatch first")
+
+local function fleetLog(event, member, value)
+    local line = ('%.0f,%s,%s,"%s"'):format(service.now(),event,member and member.id or "",
+        (tostring(value or ""):gsub('"','""'):gsub('[\r\n]',' ')))
+    print(line)
+    local file = fs.open("/"..batch.id.."_fleet.csv","a")
+    if file then file.writeLine(line); file.close() end
+end
+
+local function stopPastes(reason)
+    if not batch or batch.stopped or batch.next > #batch.jobs then return end
+    batch.stopped = true
+    fleetLog("launch_stop",nil,reason)
+    save()
+end
+
+local function fleetIsLate(now)
+    return batch.firstPaste and now-batch.firstPaste > (batch.next-1)*fleetGap+fleetLate
 end
 
 local function setPhase(phase)
@@ -89,13 +115,27 @@ end
 local function releaseTickets(tickets,keep)
     for key,chunk in pairs(tickets) do
         if not keep[key] then
+            local nextOwner
+            if batch then
+                for _,member in ipairs(batch.jobs) do
+                    if member.phase ~= "retired" and member.keep and member.keep[key] then
+                        nextOwner = member
+                        break
+                    end
+                end
+            end
             local pos = ("%d %d"):format(chunk.x,chunk.z)
-            local loaded,lines = run("forceload query "..pos)
-            local absent = not loaded and type(lines) == "table"
-                and table.concat(lines," "):find("is not marked for force loading",1,true)
-            if absent or run("forceload remove "..pos) then
-                tickets[key] = nil
+            if nextOwner then
+                nextOwner.chunks[key],tickets[key] = chunk,nil
                 save()
+            else
+                local loaded,lines = run("forceload query "..pos)
+                local absent = not loaded and type(lines) == "table"
+                    and table.concat(lines," "):find("is not marked for force loading",1,true)
+                if absent or run("forceload remove "..pos) then
+                    tickets[key] = nil
+                    save()
+                end
             end
         end
     end
@@ -126,6 +166,7 @@ local function leaseAround(x,z)
             end
         end
     end
+    if batch then job.keep = keep end
     releaseTickets(job.chunks,keep)
 end
 
@@ -216,13 +257,16 @@ local function assign(phase)
     local target = job.target
     local source = job.testFlight and "test" or job.existing and "existing"
         or job.releaseEnabled == false and "pasted-dry" or "pasted"
-    service.set("ships.s"..job.ship..".assignment",service.version,job.id,job.expiry,
+    local fields = {service.version,job.id,job.expiry,
         ("%.5f"):format(target.x),("%.5f"):format(target.y),("%.5f"):format(target.z),
-        ("%.5f"):format(job.heading),phase,source)
+        ("%.5f"):format(job.heading),phase,source}
+    if batch then fields[10],fields[11] = cfg.fleetLaneHalfWidth,batch.entryAt end
+    service.set("ships.s"..job.ship..".assignment",(table.unpack or unpack)(fields))
 end
 
 local function finish(reason)
     job.reason = reason
+    if batch and not job.cleared then stopPastes(reason) end
     setPhase("cleanup")
 end
 
@@ -238,7 +282,9 @@ local function retire()
         end
         if service.pasteRequest(mainName) == job.id then names[#names+1] = mainName end
     end
-    cleanup[job.id] = {chunks=job.chunks,names=names,ship=job.ship,spawn=job.spawn ~= nil}
+    cleanup[job.id] = {chunks=job.chunks,names=names,ship=job.ship,spawn=job.spawn ~= nil,
+        formation=batch and job.ship or nil}
+    if batch then job.phase,job.keep,job.chunks = "retired",nil,{} end
     job = nil
     save()
     return finished
@@ -257,6 +303,13 @@ local function cleanPending()
             if not assignment or assignment[2] ~= id or run("data remove storage "..service.storage.." "..path) then
                 pending.ship = nil
                 changed = true
+            end
+        end
+        if pending.formation then
+            local path = "ships.s"..pending.formation..".formation"
+            local report = service.get(path)
+            if not report or report[1] ~= id or run("data remove storage "..service.storage.." "..path) then
+                pending.formation,changed = nil,true
             end
         end
         if pending.spawn then
@@ -281,7 +334,7 @@ local function cleanPending()
         if #retry ~= #pending.names then changed = true end
         pending.names = retry
         releaseTickets(pending.chunks,{})
-        if not pending.ship and not pending.spawn and #retry == 0 and not next(pending.chunks) then
+        if not pending.ship and not pending.formation and not pending.spawn and #retry == 0 and not next(pending.chunks) then
             cleanup[id] = nil
             if pending.warned then print(id..": Cleanup complete.") end
             changed = true
@@ -302,12 +355,43 @@ local function pasteAircraft(feedback)
         print(("Target %.1f %.1f %.1f"):format(job.target.x,job.target.y,job.target.z))
     end
     feedback("vmod schem load-from-sever "..cfg.schematic)
-    feedback(("vmod schem place %d %d %d (0 %.3f 0) %s"):format(
-        p.x,p.y,p.z,-job.heading+(cfg.pasteYawOffset or 0),name))
+    if batch then
+        if fleetIsLate(service.now()) then
+            stopPastes("launch train behind schedule")
+            return finish("Fleet paste cancelled before issuing the place command")
+        end
+        job.pasteAt = service.now()
+        batch.firstPaste = batch.firstPaste or job.pasteAt
+        -- Initial estimate: 40 blocks/s to the 195-block gate plus four seconds to get moving.
+        if not batch.entryAt then
+            batch.entryAt = batch.firstPaste+math.floor((cfg.spawnRadius+4*fleetDisplacement-195)*25)+4000
+            fleetLog("planned_entry",nil,batch.entryAt)
+        end
+        batch.next = batch.next+1
+        save()
+        fleetLog("paste",job,("slot=%d x=%d y=%d z=%d"):format(job.index,p.x,p.y,p.z))
+    end
+    local command = ("vmod schem place %d %d %d (0 %.3f 0) %s"):format(
+        p.x,p.y,p.z,-job.heading+(cfg.pasteYawOffset or 0),name)
+    if batch then
+        job.pasteAt = service.now()
+        feedback(command)
+        job.pasteDoneAt = service.now()
+        save()
+    else
+        feedback(command)
+    end
     print("Waiting for the pasted main ROM to pair and register.")
 end
 
 local function prepare()
+    if batch then
+        local p = job.slot
+        leaseAround(p.x,p.z)
+        job.checkAt = service.now()+500
+        setPhase("slot_check")
+        return
+    end
     if job.existing then
         job.ship, job.heading = job.existing, 0
         setPhase("dispatching")
@@ -329,6 +413,43 @@ local function prepare()
         end
     end
     finish("No clear spawn at Y "..cfg.spawnY)
+end
+
+local function fleetTrack(now)
+    local pos,timestamp = reportedPosition(job.ship)
+    local report = service.get("ships.s"..job.ship..".formation")
+    if report and report[1] == job.id then
+        local start,entry = tonumber(report[2]),tonumber(report[3])
+        if not job.flightStart and service.number(start,job.pasteAt,now) then
+            job.flightStart = start
+            fleetLog("flight_start",job,start)
+            save()
+        end
+        if not job.diveEntry and job.flightStart and service.number(entry,job.flightStart,now) then
+            job.diveEntry = entry
+            fleetLog("dive_entry",job,entry)
+            save()
+        end
+    end
+    if not pos or not job.flightStart or timestamp < job.flightStart then return end
+    job.sample,job.sampleAt = pos,timestamp
+    local vx,vz = batch.vx,batch.vz
+    local cross = (pos.x-job.target.x)*vz-(pos.z-job.target.z)*vx
+    job.maxDrift = math.max(job.maxDrift or 0,math.abs(cross))
+    if math.abs(cross) > cfg.fleetLaneHalfWidth then stopPastes("aircraft exceeded lane corridor") end
+    if not job.cleared and (pos.x-job.slot.x)*vx+(pos.z-job.slot.z)*vz >= fleetClearance then
+        job.cleared = true
+        fleetLog("slot_clear",job,timestamp)
+        save()
+    end
+    for _,other in ipairs(batch.jobs) do
+        local p = other.sample
+        if other ~= job and other.phase ~= "retired" and p and math.abs(timestamp-other.sampleAt) <= 500 then
+            local distance = math.sqrt((p.x-pos.x)^2+(p.y-pos.y)^2+(p.z-pos.z)^2)
+            batch.minSeparation = math.min(distance,batch.minSeparation or math.huge)
+            if distance < 32 then stopPastes("sampled separation below 32 blocks") end
+        end
+    end
 end
 
 local function worker()
@@ -353,7 +474,22 @@ local function worker()
         end
         return finish("F6F request expired. Check the aircraft in game.")
     end
+    if batch and not job.launchAt and job.pasteAt and now-job.pasteAt >= 12000 then
+        return finish("Fleet aircraft did not register in time")
+    end
     if job.phase == "accepted" then return prepare() end
+    if batch and job.phase == "slot_check" then
+        if now < job.checkAt then return end
+        local previous = batch.jobs[job.index-1]
+        if previous and (previous.phase ~= "airborne" or not previous.sampleAt
+            or now-previous.sampleAt > 1000 or now-(previous.pasteDoneAt or previous.pasteAt) < fleetGap) then return end
+        local p = job.slot
+        if not spawnClear(p.x,p.y,p.z) or next(nearby(p.x,p.z,fleetClearance)) then
+            return finish("Fleet spawn slot unavailable")
+        end
+        job.spawn = p
+        return pasteAircraft(showFeedback)
+    end
     if job.phase == "placing" or (job.phase == "booting" and not job.targetOnly and not job.existing) then
         return finish("This request used the previous paste workflow. Start a fresh request.")
     end
@@ -369,12 +505,18 @@ local function worker()
         if pending and pending.id ~= job.id then return finish("Ship "..id.." already has a pending assignment.") end
         job.ship, job.mainName = id, ships[id]
         setPhase("dispatching")
+        if batch then fleetLog("registered",job,id) end
         print(("Sending coordinates to ship %s."):format(id))
+    end
+    if batch and job.launchAt then fleetTrack(now) end
+    if batch and job.launchAt and not job.flightStart and now-job.launchAt >= heartbeatTimeout then
+        return finish("Fleet ROM did not report flight start; check its loaded build")
     end
     local status = service.get("ships.s"..job.ship..".status")
     if status and status[1] ~= job.id then status = nil end
     if status and (status[2] == "recovered" or status[2] == "failed") then
         job.success = status[2] == "recovered"
+        if batch and not job.success then stopPastes("Fleet aircraft reported a flight failure") end
         local reason = job.success and "Recovered. Manual control." or "F6F stopped."
         if job.spawn and not job.testFlight then
             if status[6] == "departed" then reason = "F6F completed its departure."
@@ -413,6 +555,7 @@ local function worker()
             save()
         end
         if now-math.max(timestamp or 0,job.lastContact) >= heartbeatTimeout then
+            if batch then stopPastes("F6F aircraft contact lost") end
             return finish("F6F aircraft contact lost.")
         end
     end
@@ -435,6 +578,91 @@ local function worker()
         tell(job.player,{text="F6F airborne.",color="green"})
         if job.testFlight then print(("Ship %s started airborne guidance."):format(job.ship)) end
     end
+end
+
+if fleet then
+    if batch then
+        assert(fleet.resume,"A fleet is pending; run f6fDispatchFleet resume")
+        stopPastes("dispatcher restarted")
+    elseif not fleet.resume then
+        assert(spawnReady and radar,"Fleet dispatch needs calibrated schematic yaw and ship radar")
+        assert(service.number(fleet.heading,-360,360) and service.number(fleet.y,-64,320)
+            and inArea(fleet.x,fleet.z,0),"Invalid fleet center or heading")
+        assert(service.number(cfg.fleetLaneHalfWidth,4,16) and service.number(cfg.fleetLaneSpacing,
+            math.max(40,32+2*cfg.fleetLaneHalfWidth+2),120),"Fleet lane spacing is too small or invalid")
+        local now = service.now()
+        local yaw = math.rad(fleet.heading)
+        local vx,vz = -math.sin(yaw),math.cos(yaw)
+        batch = {id=("f6f_fleet_%.0f"):format(now),next=1,jobs={},vx=vx,vz=vz}
+        for index=1,5 do
+            local lateral, distance = (index-3)*cfg.fleetLaneSpacing,cfg.spawnRadius+(5-index)*fleetDisplacement
+            local target = {x=fleet.x+lateral*vz,y=fleet.y,z=fleet.z-lateral*vx}
+            local slot = {x=math.floor(target.x-distance*vx+0.5),y=cfg.spawnY,
+                z=math.floor(target.z-distance*vz+0.5)}
+            assert(inArea(target.x,target.z,32) and inArea(slot.x,slot.z,64)
+                and inArea(target.x+650*vx,target.z+650*vz,32),"Fleet lane leaves the configured operating area")
+            batch.jobs[index] = {id=("f6f_%.0f%d"):format(now,index),index=index,target=target,slot=slot,
+                heading=fleet.heading,chunks={},phase="queued",expiry=now+240000,releaseEnabled=false}
+        end
+        save()
+        local log = fs.open("/"..batch.id.."_fleet.csv","a")
+        if log then log.writeLine("dispatcher_utc_ms,event,request_id,value"); log.close() end
+    end
+    local tidyUntil
+    while batch or next(cleanup) do
+        local active = false
+        if batch then
+            if fleetIsLate(service.now()) then stopPastes("launch train behind schedule") end
+            for _,member in ipairs(batch.jobs) do
+                if member.phase ~= "queued" and member.phase ~= "retired" then
+                    active,job = true,member
+                    local ok,err = pcall(function()
+                        if batch.stopped and not job.launchAt and job.phase ~= "cleanup" then
+                            finish("Fleet launch cancelled before assignment")
+                        else worker() end
+                    end)
+                    if not ok then
+                        print(tostring(err))
+                        stopPastes("dispatcher error")
+                        if job and job.phase ~= "cleanup" then finish("Fleet aircraft fault") end
+                    end
+                    job = nil
+                end
+            end
+            if not batch.stopped and batch.next <= #batch.jobs then
+                local index = batch.next
+                local member,previous = batch.jobs[index],batch.jobs[index-1]
+                local now = service.now()
+                if member.phase == "queued" and (not previous or (previous.cleared
+                    and previous.phase == "airborne" and previous.sampleAt and now-previous.sampleAt <= 1000)) then
+                    member.phase,active = "accepted",true
+                    save()
+                end
+            end
+            if not active and (batch.stopped or batch.next > #batch.jobs) then
+                local first,last,count = math.huge,0,0
+                for _,member in ipairs(batch.jobs) do
+                    if member.pasteAt then fleetLog("max_cross_track",member,("%.2f"):format(member.maxDrift or 0)) end
+                    if member.diveEntry then
+                        first,last,count = math.min(first,member.diveEntry),math.max(last,member.diveEntry),count+1
+                    end
+                end
+                fleetLog("min_separation",nil,batch.minSeparation and ("%.2f"):format(batch.minSeparation) or "unavailable")
+                fleetLog("entry_spread",nil,("%d/5 entered; %s"):format(count,count >= 2 and (last-first).." ms" or "unavailable"))
+                batch = nil
+                save()
+            end
+        end
+        local ok,err = pcall(cleanPending)
+        if not ok then print(tostring(err)) end
+        if not batch then
+            tidyUntil = tidyUntil or service.now()+10000
+            if not next(cleanup) then break end
+            if service.now() >= tidyUntil then print("Cleanup pending; run f6fDispatchFleet resume"); break end
+        end
+        sleep(0.2)
+    end
+    return
 end
 
 if testFlight then

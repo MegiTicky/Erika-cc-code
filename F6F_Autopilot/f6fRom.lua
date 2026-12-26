@@ -178,18 +178,33 @@ local function runMain()
                     service.set(owned..".status",request.id,"preparing")
                     status("Preparing coordinate flight.")
                     local outcome
+                    local flightStart, firstEntry, onDiveEntry
+                    if request.formation then
+                        onDiveEntry = function(at)
+                            if flightStart and not firstEntry then
+                                firstEntry = at
+                                service.set(owned..".formation",request.id,flightStart, ("%.0f"):format(at))
+                            end
+                        end
+                    end
                     local ok,result = pcall(function()
                         assert(loadfile(fs.combine(root,"autoPilotF6F.lua")))({
                             coordinate=request.coordinate, heading=request.heading, link=link,
                             existing=request.existing, programDir=root, dryRun=request.dryRun,
-                            testDeparture=request.testDeparture,
+                            testDeparture=request.testDeparture, formation=request.formation,
+                            onDiveEntry=onDiveEntry,
                             onTakeoff=function()
                                 flying = true
                                 service.set(owned..".status",request.id,"takeoff")
                             end,
                             onAirborne=function()
+                                local at = request.formation and service.now()
                                 flying = true
                                 service.set(owned..".status",request.id,"airborne")
+                                if at and not flightStart then
+                                    flightStart = ("%.0f"):format(at)
+                                    service.set(owned..".formation",request.id,flightStart,0)
+                                end
                             end,
                             onComplete=function(value) outcome = value end,
                         })
