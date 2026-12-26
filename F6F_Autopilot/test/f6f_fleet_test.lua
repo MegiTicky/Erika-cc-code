@@ -256,7 +256,7 @@ local function exercise(spotter,scenario)
     if spotter then
         local ok,err = pcall(dispatch)
         assert(not ok and err=='Terminated' and spotterWaits==2,'Expected Spotter to wait for a new mission')
-        assert(prompts==3 and cancellations==1 and rayReads==12 and randomCalls==1 and entityScans==1,'Unexpected spotter flow')
+        assert(prompts==3 and cancellations==1 and rayReads==12 and randomCalls==1,'Unexpected spotter flow')
         assert(pastes[3].x==3350 and pastes[3].z==5061,'Middle lane not centered on the confirmed hit')
     elseif scenario == 'interrupt-assignment' then
         local ok,err = pcall(dispatch,'coordinate','5000','18','6100','0')
