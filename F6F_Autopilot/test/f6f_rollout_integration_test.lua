@@ -7,7 +7,7 @@ local function read(path)
 end
 local mission = read("autoPilotF6F.lua")
 local start = assert(mission:find("            local surfaces, bearingFeedForward\n",1,true))
-local finish = assert(mission:find("            local left, right, up, down = setControls",start,true))
+local finish = assert(mission:find("            local resetAt =",start,true))
 local controlBlock = mission:sub(start,finish-1)
 local controller = dofile("f6fAttitude.lua")
 local function clamp(n,low,high) return math.max(low,math.min(high,n)) end

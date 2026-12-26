@@ -406,7 +406,7 @@ local function verifyRack(c, rack)
     end
 end
 
-local function setControls(c, s, bank, pitch, throttle, pull, quietRoll, attitude)
+local function setControls(c, s, bank, pitch, throttle, pull, quietRoll, attitude, elevator, resetAt)
     local rollOut = c.rollGain*(bank-s.roll) - c.rollDamping*s.rollRate
     if quietRoll then rollOut = 0 end
     local pitchOut = c.pitchGain*(pitch-s.pitch) - c.pitchDamping*s.pitchRate + (pull or 0)
@@ -415,6 +415,22 @@ local function setControls(c, s, bank, pitch, throttle, pull, quietRoll, attitud
     elseif c.dryRun and c.trial then
         local authority = clamp((40/math.max(20,s.speed))^2,0.3,2)
         rollOut,pitchOut = authority*rollOut,authority*pitchOut
+    end
+    local resetStarted
+    if elevator then
+        local forwardSpeed = s.vel.x*s.forward.x+s.vel.z*s.forward.z
+        if not resetAt or elevator.used or pitchOut > -14.5 or forwardSpeed < 12
+            or s.vel.y < 0 or s.pitch < 8 or s.pitch-pitch < 10 then
+            elevator.since,elevator.neutral = nil,nil
+        elseif elevator.neutral then
+            elevator.neutral,elevator.used = nil,true
+            pitchOut = 6
+        elseif not elevator.since or s.pitch <= elevator.baseline-2 then
+            elevator.since,elevator.baseline = resetAt,s.pitch
+        elseif resetAt-elevator.since >= 1000 then
+            elevator.neutral,resetStarted = true,true
+            pitchOut = 0
+        end
     end
     local out = c.outputs
     local function split(n, positive, negative)
@@ -426,7 +442,7 @@ local function setControls(c, s, bank, pitch, throttle, pull, quietRoll, attitud
     local right, left = split(rollOut,out.rollRight,out.rollLeft)
     local up, down = split(pitchOut,out.pitchUp,out.pitchDown)
     if throttle ~= nil then redstone.setAnalogOutput(out.throttle,math.floor(clamp(throttle,0,15)+0.5)) end
-    return left, right, up, down
+    return left, right, up, down, resetStarted
 end
 
 local function approachOrientation(heading, pitch)
@@ -678,6 +694,7 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
     local clearedStart = not groundStart and not c.freshPaste
     local turnState = {}
     local attitudeStep, fleetAttitudeEngaged
+    local elevator = {}
     local attitudeSpeedTrim = 0
     local shipMotion = {}
     local startedAt = os.epoch("utc")
@@ -1351,7 +1368,16 @@ local function runFlight(c, route, map, rack, altitude, survey, groundStart, lin
             end
             local localThrottle
             if not link then localThrottle = throttle end
-            local left, right, up, down = setControls(c,s,bank,desiredPitch,localThrottle,pull,quietRoll,surfaces)
+            -- Try the reset during transit only, never during takeoff, dive, or pullout.
+            local resetAt = (phase == "TURN" or phase == "CRUISE") and not releaseDone
+                and clearance > c.clearanceMargin+c.turnFloorMargin and gap <= c.controlDelay and now or nil
+            local left, right, up, down, resetStarted =
+                setControls(c,s,bank,desiredPitch,localThrottle,pull,quietRoll,surfaces,elevator,resetAt)
+            if resetStarted then
+                local message = "Pitch-down reset: no nose-down response at forward speed"
+                print(message)
+                if log then log(totalTicks,"STEERING",message) end
+            end
             if formation and phase == "DIVE" and not reportedDive then
                 reportedDive = true
                 if c.onDiveEntry then c.onDiveEntry(os.epoch("utc")) end

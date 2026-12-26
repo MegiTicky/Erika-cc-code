@@ -136,6 +136,13 @@ local function replay(options)
     end
     frames[4].z = -(options.cruiseRange or 400)
     frames[4].vz = options.cruiseSpeed
+    if options.elevator then
+        for n=28,1,-1 do
+            table.insert(frames,5,{x=0,y=204+n/4,z=-400+2*n,vy=5,
+                vz=options.elevator == "backward" and -40 or 40,
+                pitch=options.elevator == "responding" and 25-n/3 or 20+n/10})
+        end
+    end
     if options.live and not options.pullout then
         -- Wait for the original 200 ms second-release delay before departing.
         for _=1,5 do table.insert(frames,9,frames[9]) end
@@ -165,7 +172,7 @@ local function replay(options)
     env.print = function(line) logs[#logs+1] = line end
     env.redstone = {setAnalogOutput=function(side,power) outputs[side] = power end,
         setOutput=function(side,value) if value then pulses[side]=(pulses[side] or 0)+1 end end}
-    local function pitch() return math.rad(frames[i].vy and frames[i].vy < 0 and -25 or 0) end
+    local function pitch() return math.rad(frames[i].pitch or (frames[i].vy and frames[i].vy < 0 and -25 or 0)) end
     env.ship = {getWorldspacePosition=function() return frames[i] end,
         getVelocity=function() return {x=frames[i].vx or 0,y=frames[i].vy or 0,z=frames[i].vz or 40} end,
         getOmega=function() return {x=0,y=0,z=0} end,
@@ -186,6 +193,7 @@ local function replay(options)
         commands[i] = commands[i] or {}
         commands[i].roll = (outputs.right or 0)-(outputs.left or 0)
         commands[i].pitch = (outputs.top or 0)-(outputs.bottom or 0)
+        commands[i].pitchUp, commands[i].pitchDown = outputs.top,outputs.bottom
         i = i+1
         now = now+(i == 4 and options.gapAtTurn or 50)
         if frames[i] then return "timer",1 end
@@ -199,6 +207,7 @@ local function replay(options)
         onDiveEntry=function(at) entries[#entries+1] = at end,
         onComplete=function(value) outcome = value end,
         link={update=function(at,throttle,_,rudder)
+            rudder = rudder or 0
             commands[i] = {throttle=throttle,rudder=rudder}
             return rudder,throttle,at
         end,close=function() end},
@@ -301,4 +310,20 @@ local fallbackOutcome, fallbackControls, _, _, fallbackLines, fallback =
 local _, warningCount = table.concat(fallbackLines,"\n"):gsub("Fleet quaternion guidance unavailable","")
 assert(warningCount == 1 and not next(fallback) and fallbackControls[2].roll > 0
     and fallbackOutcome == "Departure complete.","Unavailable quaternion guidance must warn once and keep target steering")
+
+local _, stuckControls, _, _, stuckLines = replay({elevator="stuck"})
+local resets = 0
+for i=6,31 do
+    local before, neutral, pulse, after = stuckControls[i-1],stuckControls[i],stuckControls[i+1],stuckControls[i+2]
+    if before.pitchDown == 15 and neutral.pitchUp == 0 and neutral.pitchDown == 0
+        and pulse.pitchUp and pulse.pitchUp > 0 and pulse.pitchDown == 0 and after.pitchDown == 15 then
+        resets = resets+1
+    end
+end
+assert(resets == 1,"A stuck elevator must neutralize, pulse up once, then resume pitch-down")
+assert(table.concat(stuckLines,"\n"):find("Pitch-down reset",1,true),"Log the elevator reset")
+for _, mode in ipairs({"responding","backward"}) do
+    local _, _, _, _, flightLines = replay({elevator=mode})
+    assert(not table.concat(flightLines,"\n"):find("Pitch-down reset",1,true),"Unexpected reset: "..mode)
+end
 print("F6F formation shared quaternion guidance, safety guards, and fallback checks passed")
